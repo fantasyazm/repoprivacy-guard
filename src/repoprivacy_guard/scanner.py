@@ -373,17 +373,34 @@ def _should_skip_single_file(file_path: Path, config: ScanConfig) -> bool:
 
 
 def _build_git_env(allowed_root: Path | None) -> dict[str, str] | None:
-    """当存在 allowed_root 时设置 GIT_CEILING_DIRECTORIES 阻止 git 向上穿越查找父仓库。"""
+    """当存在 allowed_root 时设置 GIT_CEILING_DIRECTORIES 并清理外部 Git 目录覆盖变量。"""
     if allowed_root is None:
         return None
     resolved_root = allowed_root.resolve()
     parent = resolved_root.parent
     env = os.environ.copy()
+    for var_name in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ):
+        env.pop(var_name, None)
     if parent != resolved_root:
         existing = env.get("GIT_CEILING_DIRECTORIES", "")
         ceiling = str(parent)
         env["GIT_CEILING_DIRECTORIES"] = f"{ceiling}{os.pathsep}{existing}" if existing else ceiling
     return env
+
+
+def _resolve_git_meta_path(raw_path: str, base_dir: Path) -> Path:
+    """解析 git rev-parse 返回的相对或绝对元数据目录路径。"""
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        candidate = base_dir / candidate
+    return candidate.resolve()
 
 
 def _run_git(
@@ -409,17 +426,44 @@ def _run_git(
 
 
 def _ensure_git_repo(repo_path: Path, *, allowed_root: Path | None = None) -> Path:
-    """确认目标路径位于有效 Git 仓库内并返回仓库根目录，必要时校验不越界 allowed_root。"""
+    """确认目标路径位于有效 Git 仓库内并返回仓库根目录，必要时校验仓库及 gitdir 均不越界 allowed_root。"""
     if not repo_path.exists():
         raise ScannerError(f"目标路径不存在: {repo_path}")
     target_dir = repo_path if repo_path.is_dir() else repo_path.parent
+    allowed_root_resolved = allowed_root.resolve() if allowed_root is not None else None
+    if allowed_root_resolved is not None and not _is_within_root(target_dir, allowed_root_resolved):
+        raise PermissionError("拒绝访问：目标路径超出允许的根目录边界。")
+
     proc = _run_git(target_dir, ["rev-parse", "--show-toplevel"], allowed_root=allowed_root)
     if proc.returncode != 0:
         err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
         raise ScannerError(f"目标路径不是有效的 Git 仓库: {err_msg or target_dir}")
     repo_root = Path(proc.stdout.decode("utf-8", errors="replace").strip()).resolve()
-    if allowed_root is not None and not repo_root.is_relative_to(allowed_root.resolve()):
-        raise PermissionError("拒绝访问：Git 仓库根目录超出允许的根目录边界。")
+    if allowed_root_resolved is not None:
+        if not _is_within_root(repo_root, allowed_root_resolved):
+            raise PermissionError("拒绝访问：Git 仓库根目录超出允许的根目录边界。")
+
+        meta_proc = _run_git(
+            target_dir,
+            ["rev-parse", "--git-dir", "--git-common-dir"],
+            allowed_root=allowed_root,
+        )
+        if meta_proc.returncode != 0:
+            err_msg = meta_proc.stderr.decode("utf-8", errors="replace").strip()
+            raise ScannerError(f"无法解析 Git 元数据目录: {err_msg or target_dir}")
+        meta_lines = [
+            line.strip()
+            for line in meta_proc.stdout.decode("utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        if len(meta_lines) != 2:
+            raise PermissionError("拒绝访问：无法确认 Git 元数据目录处于允许的根目录边界内。")
+        git_dir = _resolve_git_meta_path(meta_lines[0], target_dir)
+        git_common_dir = _resolve_git_meta_path(meta_lines[1], target_dir)
+        if not _is_within_root(git_dir, allowed_root_resolved) or not _is_within_root(
+            git_common_dir, allowed_root_resolved
+        ):
+            raise PermissionError("拒绝访问：Git 元数据目录超出允许的根目录边界。")
     return repo_root
 
 
