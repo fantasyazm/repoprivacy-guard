@@ -73,20 +73,28 @@ repoprivacy-guard check-text --text "contact=alice@example.com token=sk-test-EXA
 
 | 规则 ID / Rule ID | 严重级别 / Severity | 检测范围 / Coverage |
 | --- | --- | --- |
-| `PEM_PRIVATE_KEY` | `blocker` | PEM 私钥起始标记（RSA/EC/DSA/OPENSSH/PGP/ENCRYPTED） |
+| `PEM_PRIVATE_KEY` | `blocker` | PEM/PGP 私钥起始标记（RSA/EC/DSA/OPENSSH/PGP/ENCRYPTED） |
 | `AWS_ACCESS_KEY` | `blocker` | AWS Access Key ID（`AKIA`/`ASIA`/`AIDA`/`AROA`） |
-| `OPENAI_API_KEY` | `blocker` | OpenAI API Key（支持项目/服务账号前缀，自动过滤明显占位串） |
+| `AWS_SECRET_ACCESS_KEY` | `blocker` | AWS Secret Access Key 赋值（支持引号与 `.env`/YAML 无引号） |
+| `ANTHROPIC_API_KEY` | `blocker` | Anthropic API Key（`sk-ant-...`） |
+| `OPENAI_API_KEY` | `blocker` | OpenAI API Key（支持项目/服务账号前缀，自动过滤占位串） |
 | `GITHUB_TOKEN` | `blocker` | GitHub Classic / Fine-grained Token（`ghp_`/`gho_`/`github_pat_` 等） |
+| `GITLAB_TOKEN` | `blocker` | GitLab Personal/Deploy/Runner Token（`glpat-`/`gldt-`/`glrt-` 等） |
+| `HUGGINGFACE_TOKEN` | `blocker` | Hugging Face Access Token（`hf_...`） |
+| `NPM_TOKEN` | `blocker` | npm Access Token（`npm_...`） |
+| `PYPI_TOKEN` | `blocker` | PyPI API Token（`pypi-...`） |
 | `SLACK_TOKEN` | `blocker` | Slack Bot/User/App Token（`xoxb-`/`xoxp-` 等） |
 | `GOOGLE_API_KEY` | `blocker` | Google API Key（`AIza...`） |
 | `STRIPE_LIVE_KEY` | `blocker` | Stripe 生产密钥（`sk_live_`/`rk_live_`） |
-| `PLAINTEXT_PASSWORD` | `blocker` | 明文密码/密钥赋值（自动排除环境变量引用与常见占位词） |
+| `JWT_TOKEN` | `blocker` | 硬编码 JWT（`eyJ...` 三段式令牌） |
+| `DATABASE_URI_CREDENTIALS` | `blocker` | 带明文凭据的数据库连接 URI（PostgreSQL/MySQL/MongoDB/Redis/AMQP/MSSQL） |
+| `PLAINTEXT_PASSWORD` | `blocker` | 明文密码/密钥赋值（支持引号含空格与 `.env`/YAML 无引号值，排除环境变量与代码引用） |
 | `CUSTOM_KEYWORD` | `blocker`（可配） | `repoprivacy.toml` 或外部敏感词文件中的自定义词条 |
 | `STRIPE_TEST_KEY` | `major` | Stripe 测试密钥（`sk_test_`/`rk_test_`） |
-| `HIGH_ENTROPY_SECRET` | `major` | 密钥上下文赋值中的高 Shannon 熵字符串（可配置阈值与开关） |
-| `CN_MOBILE_PHONE` | `major` | 中国大陆手机号码（支持 `--no-cn-phone` 或配置关闭） |
-| `LOCAL_ABSOLUTE_PATH` | `major` | Windows 盘符路径与 macOS/Linux 个人家目录绝对路径（排除 URL 与示例用户名） |
-| `EMAIL_ADDRESS` | `minor` | 通用邮箱地址（内置 `example.com` 等白名单域名，支持自定义白名单） |
+| `HIGH_ENTROPY_SECRET` | `major` | 密钥上下文赋值中的高 Shannon 熵字符串（排除 UUID/SHA/SRI 哈希） |
+| `CN_MOBILE_PHONE` | `major` | 中国大陆手机号码（支持连字符/空格分组与 `+86`，排除业务数字 ID，支持关闭） |
+| `LOCAL_ABSOLUTE_PATH` | `major` | Windows 盘符/UNC/`\\?\`、`file:///` URI 与 macOS/Linux 家目录路径（排除网络 URL、JS 正则与示例用户名） |
+| `EMAIL_ADDRESS` | `minor` | 通用邮箱地址（内置 `example.com` 等白名单域名，覆盖文件与 Git Commit Author/Committer 身份） |
 
 ### 忽略机制 / Ignore Directives
 
@@ -122,13 +130,29 @@ jobs:
 
 ## pre-commit 集成 / pre-commit Hook
 
+推荐直接引用本仓库内置的 `.pre-commit-hooks.yaml`（可通过 `args` 覆盖默认 `--fail-on` 阈值）：
+
+```yaml
+repos:
+  - repo: https://github.com/fantasyazm/repoprivacy-guard
+    rev: v0.1.0
+    hooks:
+      - id: repoprivacy-guard-staged
+        args: ["--fail-on", "major"]
+      - id: repoprivacy-guard-scan
+        args: ["--fail-on", "blocker"]
+```
+
+也可使用本地已安装环境（`repo: local`）：
+
 ```yaml
 repos:
   - repo: local
     hooks:
       - id: repoprivacy-guard-staged
         name: repoprivacy-guard (staged diff)
-        entry: repoprivacy-guard scan-staged --fail-on blocker
+        entry: repoprivacy-guard scan-staged
+        args: ["--fail-on", "blocker"]
         language: system
         pass_filenames: false
 ```
@@ -166,7 +190,7 @@ MCP 客户端配置示例（JSON）：
 
 - 在 Windows + Python 3.10.11 环境下完成以下实测验证：
   - `ruff check .`：静态检查 0 警告。
-  - `python -X utf8 -m pytest -v`：21 项单元测试全部通过（覆盖规则正负例、高熵检测、邮箱白名单、忽略机制、临时 Git 仓库暂存区与历史已删除文件扫描、二进制跳过、JSON/SARIF 结构、脱敏掩码防明文泄露、CLI 退出码及 MCP stdio 端到端调用）。
+  - `python -X utf8 -m pytest -v`：36 项单元测试全部通过（覆盖多平台凭据规则与防误报、高熵检测、邮箱白名单、忽略机制与 ReDoS 防护、同行多密钥脱敏、临时 Git 仓库中文路径/Merge 冲突/Commit Author 身份/二进制跳过、JSON/SARIF v2.1.0 编码与指纹、CLI 退出码与 `action.yml` 防注入，以及 MCP stdio 三重越界拦截、畸形帧容错与参数校验）。
   - 仓库自扫：`repoprivacy-guard scan . --fail-on minor` 与 `repoprivacy-guard scan-history . --fail-on minor` 均为 0 命中（退出码 `0`）。
 
 ## License

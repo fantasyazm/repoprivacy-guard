@@ -5,22 +5,40 @@ from __future__ import annotations
 import fnmatch
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from .models import DEFAULT_IGNORED_DIRS
 
 IGNORE_FILENAME = ".repoprivacyignore"
+_INLINE_IGNORE_MAX_TAIL = 4096
 
-# 匹配行内忽略指令：
+# 匹配行内忽略指令尾部（已剥离注释前缀、尾部空白及可选闭合注释标记），无重叠空白回溯：
 #   # repoprivacy: ignore
 #   # repoprivacy: ignore[EMAIL_ADDRESS, LOCAL_ABSOLUTE_PATH]
 #   // repoprivacy: ignore EMAIL_ADDRESS
 #   # repoprivacy: ignore-next-line[CN_MOBILE_PHONE]
-_INLINE_IGNORE_RE = re.compile(
-    r"(?:#|//|/\*|<!--)\s*repoprivacy\s*:\s*ignore(?P<next>-next-line)?"
-    r"(?:\s*(?:\[(?P<bracketed>[^\]]+)\]|(?P<spaced>[A-Za-z0-9_,\s-]+?)))?"
-    r"(?:\s*(?:\*/|-->))?\s*$",
+_INLINE_IGNORE_TAIL_RE = re.compile(
+    r"^[ \t]*:[ \t]*ignore(?P<next>-next-line)?"
+    r"(?:[ \t]*\[(?P<bracketed>[^\]\r\n]+)\]"
+    r"|[ \t]+(?P<spaced>[A-Za-z0-9_-]+(?:[ \t]*,[ \t]*[A-Za-z0-9_-]+|[ \t]+[A-Za-z0-9_-]+)*))?$",
     re.IGNORECASE,
+)
+
+# 兼容直接导入检查的线性行内忽略正则（消除多层空白重叠，避免 ReDoS）
+_INLINE_IGNORE_RE = re.compile(
+    r"(?:#|//|/\*|<!--)[ \t]*repoprivacy[ \t]*:[ \t]*ignore(?P<next>-next-line)?"
+    r"(?:[ \t]*\[(?P<bracketed>[^\]\r\n]+)\]"
+    r"|[ \t]+(?P<spaced>[A-Za-z0-9_-]+(?:[ \t]*,[ \t]*[A-Za-z0-9_-]+|[ \t]+[A-Za-z0-9_-]+)*))?"
+    r"[ \t]*(?:(?:\*/|-->)[ \t]*)?$",
+    re.IGNORECASE,
+)
+
+_COMMENT_OPENERS: tuple[tuple[str, str | None], ...] = (
+    ("<!--", "-->"),
+    ("/*", "*/"),
+    ("//", None),
+    ("#", None),
 )
 
 
@@ -40,24 +58,66 @@ class InlineIgnoreDirective:
 
 
 def parse_inline_ignore(line: str) -> InlineIgnoreDirective | None:
-    """从单行文本中解析行内 repoprivacy ignore 指令。"""
-    match = _INLINE_IGNORE_RE.search(line)
-    if not match:
+    """从单行文本中解析行内 repoprivacy ignore 指令（严格线性时间，防 ReDoS）。"""
+    lowered = line.lower()
+    if "repoprivacy" not in lowered:
         return None
-    is_next = bool(match.group("next"))
-    spec = match.group("bracketed") or match.group("spaced") or ""
-    tokens = [
-        token.strip().upper()
-        for token in re.split(r"[,\s]+", spec.strip())
-        if token.strip()
-    ]
-    if not tokens:
-        return InlineIgnoreDirective(ignore_all=True, rule_ids=frozenset(), next_line=is_next)
-    return InlineIgnoreDirective(
-        ignore_all=False,
-        rule_ids=frozenset(tokens),
-        next_line=is_next,
-    )
+
+    search_from = 0
+    while True:
+        idx = lowered.find("repoprivacy", search_from)
+        if idx < 0:
+            return None
+        search_from = idx + 11
+
+        # 向前跳过水平空白，验证前面紧跟合法注释前缀
+        cursor = idx
+        while cursor > 0 and line[cursor - 1] in (" ", "\t"):
+            cursor -= 1
+
+        matched_closer: str | None = None
+        has_opener = False
+        for opener, closer in _COMMENT_OPENERS:
+            if cursor >= len(opener) and line[cursor - len(opener) : cursor] == opener:
+                has_opener = True
+                matched_closer = closer
+                break
+        if not has_opener:
+            continue
+
+        tail = line[idx + 11 :].rstrip(" \t\r\n")
+        if len(tail) > _INLINE_IGNORE_MAX_TAIL:
+            return None
+
+        if matched_closer and tail.endswith(matched_closer):
+            tail = tail[: -len(matched_closer)].rstrip(" \t")
+        elif tail.endswith("*/"):
+            tail = tail[:-2].rstrip(" \t")
+        elif tail.endswith("-->"):
+            tail = tail[:-3].rstrip(" \t")
+
+        match = _INLINE_IGNORE_TAIL_RE.match(tail)
+        if not match:
+            continue
+
+        is_next = bool(match.group("next"))
+        spec = match.group("bracketed") or match.group("spaced") or ""
+        tokens = [
+            token.strip().upper()
+            for token in re.split(r"[,\s]+", spec.strip())
+            if token.strip()
+        ]
+        if not tokens:
+            return InlineIgnoreDirective(
+                ignore_all=True,
+                rule_ids=frozenset(),
+                next_line=is_next,
+            )
+        return InlineIgnoreDirective(
+            ignore_all=False,
+            rule_ids=frozenset(tokens),
+            next_line=is_next,
+        )
 
 
 class IgnoreMatcher:
@@ -114,7 +174,9 @@ class IgnoreMatcher:
             return False
         parts = [part for part in normalized.split("/") if part]
 
-        # 1. 内置目录排除（如 .git、.venv、__pycache__、*.egg-info）
+        # 1. 内置目录排除（如 .git、.venv、__pycache__、*.egg-info），同时兼容 worktree/submodule 的 .git 文件
+        if ".git" in self._dir_names and parts[-1] == ".git":
+            return True
         for idx, part in enumerate(parts):
             is_dir_part = is_dir or idx < len(parts) - 1
             if is_dir_part and (part in self._dir_names or part.endswith(".egg-info")):
@@ -165,14 +227,29 @@ def _match_directory_pattern(
     return any(fnmatch.fnmatch(part, pattern) for part in dir_parts)
 
 
-def _glob_match(path: str, pattern: str) -> bool:
-    """支持 ** 跨目录通配的简单路径匹配。"""
-    if "**" not in pattern:
-        return fnmatch.fnmatch(path, pattern)
-    # 将 ** 转换为正则，精准兼容 Windows 与 POSIX
-    escaped = re.escape(pattern)
+def _normalize_glob_pattern(pattern: str) -> str:
+    """折叠重复的 ** 与 /**/ 片段，消除多余回溯。"""
+    collapsed = re.sub(r"/{2,}", "/", pattern)
+    collapsed = re.sub(r"\*{3,}", "**", collapsed)
+    collapsed = re.sub(r"(?:\*\*/)+", "**/", collapsed)
+    collapsed = re.sub(r"(?:/\*\*)+", "/**", collapsed)
+    return collapsed
+
+
+@lru_cache(maxsize=1024)
+def _compile_glob_pattern(pattern: str) -> re.Pattern[str]:
+    """将含 ** 的通配模式编译为缓存正则。"""
+    normalized = _normalize_glob_pattern(pattern)
+    escaped = re.escape(normalized)
     escaped = escaped.replace(r"\*\*/", "(?:.+/)?")
     escaped = escaped.replace(r"\*\*", ".*")
     escaped = escaped.replace(r"\*", "[^/]*")
     escaped = escaped.replace(r"\?", "[^/]")
-    return re.fullmatch(escaped, path) is not None
+    return re.compile(escaped)
+
+
+def _glob_match(path: str, pattern: str) -> bool:
+    """支持 ** 跨目录通配的缓存路径匹配。"""
+    if "**" not in pattern:
+        return fnmatch.fnmatch(path, pattern)
+    return _compile_glob_pattern(pattern).fullmatch(path) is not None

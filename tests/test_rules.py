@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from repoprivacy_guard.config import load_config
+from repoprivacy_guard.config import _fallback_parse_toml, load_config
 from repoprivacy_guard.models import ScanConfig, Severity
 from repoprivacy_guard.rules import evaluate_line, shannon_entropy
 from repoprivacy_guard.scanner import scan_text
@@ -188,3 +188,170 @@ def test_custom_keywords_from_toml_and_file(tmp_path: Path) -> None:
     )
     assert len(result.findings) == 2
     assert all(f.rule_id == "CUSTOM_KEYWORD" and f.severity == Severity.BLOCKER for f in result.findings)
+
+
+def test_m05_extended_secret_and_path_detection() -> None:
+    """M-05 回归：PGP 私钥、无引号 .env、含空格密码、JWT、DB URI、多平台 Token 与扩展路径。"""
+    jwt_sample = _join(
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+        "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlVzZXIifQ.",
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+    )
+    db_uri_sample = _join(
+        "DATABASE_URL=",
+        "postgres://",
+        "admin:",
+        "S3cur3P@ss123",
+        "@db.prod.internal:5432/app",
+    )
+    cases = [
+        ("PEM_PRIVATE_KEY", _join("-----", "BEGIN PGP PRIVATE KEY BLOCK", "-----")),
+        ("PLAINTEXT_PASSWORD", _join("DB_PASSWORD=", "S3cur3#P@ss987")),
+        ("PLAINTEXT_PASSWORD", _join('password = "', "my super secret pass phrase", '"')),
+        (
+            "HIGH_ENTROPY_SECRET",
+            _join("API_KEY=", "Z9xQ4mK8pL2vR7wT", "3nB6jH1cF5yD8sA2"),
+        ),
+        (
+            "AWS_SECRET_ACCESS_KEY",
+            _join("AWS_SECRET_ACCESS_KEY=", "wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYz9x8K7m6N5"),
+        ),
+        (
+            "ANTHROPIC_API_KEY",
+            _join("key=", "sk-ant-api03-", "AbCdEf1234567890GhIjKl1234567890"),
+        ),
+        (
+            "GITLAB_TOKEN",
+            _join("gl=", "glpat-", "A1b2C3d4E5f6G7h8I9j0K1l2"),
+        ),
+        (
+            "HUGGINGFACE_TOKEN",
+            _join("hf=", "hf_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7"),
+        ),
+        (
+            "NPM_TOKEN",
+            _join("npm=", "npm_", "AbCdEf1234567890GhIjKl1234567890MnOp"),
+        ),
+        (
+            "PYPI_TOKEN",
+            _join("pypi=", "pypi-", "AgEIcHlwaS5vcmc1234567890AbCdEfGhIjKlMnOp"),
+        ),
+        ("JWT_TOKEN", f"token = '{jwt_sample}'"),
+        ("DATABASE_URI_CREDENTIALS", db_uri_sample),
+        (
+            "LOCAL_ABSOLUTE_PATH",
+            _join("uri = 'file:///", chr(67), ":/", "Users/", "realdev/secret.txt'"),
+        ),
+        (
+            "LOCAL_ABSOLUTE_PATH",
+            _join("uri = 'file:///", "Users/realdev/secret.txt'"),
+        ),
+        (
+            "LOCAL_ABSOLUTE_PATH",
+            _join("unc = '", chr(92) * 2, "fileserver", chr(92), "share", chr(92), "doc.txt'"),
+        ),
+        (
+            "LOCAL_ABSOLUTE_PATH",
+            _join(
+                "ext = '",
+                chr(92) * 2,
+                "?",
+                chr(92),
+                chr(67),
+                ":",
+                chr(92),
+                "Users",
+                chr(92),
+                "realdev",
+                chr(92),
+                "secret.txt'",
+            ),
+        ),
+        (
+            "LOCAL_ABSOLUTE_PATH",
+            _join(
+                "dollar = '",
+                chr(67),
+                ":",
+                chr(92),
+                "Users",
+                chr(92),
+                "realdev",
+                chr(92),
+                "$private",
+                chr(92),
+                "a.txt'",
+            ),
+        ),
+        ("CN_MOBILE_PHONE", _join("contact: ", "138", "-1234-", "5678")),
+        # 收紧 is_placeholder：偶然含 example/xxxx 的真实密码或 Token 不应被放行
+        ("PLAINTEXT_PASSWORD", _join("password = '", "MyExampleProdPass#2026", "'")),
+        (
+            "GITHUB_TOKEN",
+            _join("token = '", "ghp_", "AbCdxxxx1234567890GhIjKl1234567890Mn'"),
+        ),
+    ]
+    cfg = ScanConfig()
+    for expected_rule, line in cases:
+        matches = evaluate_line(line, cfg)
+        rule_ids = [m.rule_id for m in matches]
+        assert expected_rule in rule_ids, f"预期命中 {expected_rule}，实际 {rule_ids} | {line}"
+
+    # 验证 Anthropic key 不会被误归类为 OPENAI_API_KEY
+    ant_line = _join("k=", "sk-ant-api03-", "AbCdEf1234567890GhIjKl1234567890")
+    ant_ids = {m.rule_id for m in evaluate_line(ant_line, cfg)}
+    assert ant_ids == {"ANTHROPIC_API_KEY"}
+
+    # 验证带凭据 DB URI 不再误报 EMAIL_ADDRESS
+    db_ids = {m.rule_id for m in evaluate_line(db_uri_sample, cfg)}
+    assert "DATABASE_URI_CREDENTIALS" in db_ids
+    assert "EMAIL_ADDRESS" not in db_ids
+
+
+def test_m05_false_positive_eliminations() -> None:
+    """M-05 回归：消除 JS 正则、Windows 示例用户、11 位业务 ID、SRI 哈希与代码变量赋值误报。"""
+    win_example = _join(
+        "p = '",
+        chr(67),
+        ":",
+        chr(92),
+        "Users",
+        chr(92),
+        "example",
+        chr(92),
+        "project",
+        chr(92),
+        "demo.py'",
+    )
+    sri_line = _join(
+        'token = "sha512-',
+        "9xQ4mK8pL2vR7wT3nB6jH1cF5yD8sA2Z9xQ4mK8pL2v==",
+        '"',
+    )
+    safe_lines = [
+        "const r = {a:/foo/g, b:/bar/i};",
+        win_example,
+        "const txId = 15000000001;",
+        "order_id = 13812345678",
+        sri_line,
+        "password = config.password",
+        "db_password = user_input_value",
+        "DB_PASSWORD=${DB_PASSWORD}",
+        "DATABASE_URL=postgres://user:password@localhost:5432/app",
+    ]
+    cfg = ScanConfig()
+    for line in safe_lines:
+        assert evaluate_line(line, cfg) == [], f"不应触发误报: {line}"
+
+
+def test_m06_fallback_toml_single_quoted_literal() -> None:
+    """m-06 回归：TOML 回退解析器对单引号字面量按原样读取，不做反斜杠转义。"""
+    bs = chr(92)
+    toml_text = (
+        "[rules]\n"
+        f"literal_val = 'alpha{bs}nbeta{bs}tgamma'\n"
+        f"literal_arr = ['dir{bs}sub', 'x{bs}y']\n"
+    )
+    parsed = _fallback_parse_toml(toml_text)
+    assert parsed["rules"]["literal_val"] == f"alpha{bs}nbeta{bs}tgamma"
+    assert parsed["rules"]["literal_arr"] == [f"dir{bs}sub", f"x{bs}y"]

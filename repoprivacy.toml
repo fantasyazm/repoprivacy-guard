@@ -1,0 +1,16 @@
+# repoprivacy-guard 仓库自扫配置
+
+[scan]
+fail_on = "blocker"
+enable_cn_phone = true
+enable_entropy = true
+respect_ignore_file = true
+include_refs = true
+check_commit_identities = true
+exclude_ref_prefixes = ["refs/orca/checkpoints/"]
+
+[rules]
+# 允许本仓公开维护者身份邮箱在工作区与 Git 提交历史扫描中放行
+allowed_emails = [
+    "fantasyazm@outlook.com",
+]

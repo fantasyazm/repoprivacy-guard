@@ -49,7 +49,9 @@ runs:
 
     - name: Install repoprivacy-guard
       shell: bash
-      run: python -X utf8 -m pip install --no-cache-dir "${{ github.action_path }}"
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: python -X utf8 -m pip install --no-cache-dir "$ACTION_PATH"
 
     - name: Run repoprivacy-guard
       id: run-scan
@@ -73,16 +75,37 @@ runs:
             ;;
         esac
 
-        ARGS=("$SUBCMD" "$RPG_PATH" "--fail-on" "$RPG_FAIL_ON" "--format" "$RPG_FORMAT")
+        # 防止输入值包含换行符注入 GITHUB_OUTPUT
+        for val in "$RPG_PATH" "$RPG_CONFIG" "$RPG_FAIL_ON" "$RPG_FORMAT" "$RPG_SARIF_FILE"; do
+          if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+            echo "Invalid input: newline characters are not allowed" >&2
+            exit 2
+          fi
+        done
+
+        # 防止 inputs.path 以 '-' 开头触发 CLI 选项注入
+        if [[ "$RPG_PATH" == -* ]]; then
+          echo "Invalid path: must not start with '-' ($RPG_PATH)" >&2
+          exit 2
+        fi
+
+        ARGS=("$SUBCMD" "--fail-on" "$RPG_FAIL_ON" "--format" "$RPG_FORMAT")
         if [ -n "$RPG_CONFIG" ]; then
           ARGS+=("--config" "$RPG_CONFIG")
         fi
         if [ -n "$RPG_SARIF_FILE" ]; then
           ARGS+=("--sarif-file" "$RPG_SARIF_FILE")
         fi
+        ARGS+=("--" "$RPG_PATH")
 
         repoprivacy-guard "${ARGS[@]}"
         CODE=$?
-        echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
-        echo "sarif_file=$RPG_SARIF_FILE" >> "$GITHUB_OUTPUT"
+
+        EOF_DELIM="RPG_EOF_$(python -X utf8 -c 'import secrets; print(secrets.token_hex(16))')"
+        {
+          echo "exit_code=$CODE"
+          echo "sarif_file<<$EOF_DELIM"
+          echo "$RPG_SARIF_FILE"
+          echo "$EOF_DELIM"
+        } >> "$GITHUB_OUTPUT"
         exit "$CODE"

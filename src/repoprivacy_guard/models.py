@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -46,15 +47,39 @@ def mask_value(secret: str) -> str:
     length = len(text)
     if length == 0:
         return "****"
-    if length <= 4:
+    if length <= 8:
         return "*" * length
-    if length <= 10:
-        return f"{text[:2]}{'*' * (length - 4)}{text[-2:]}"
+    if length == 9:
+        return f"{text[:1]}{'*' * 7}{text[-1:]}"
+    if length <= 12:
+        return f"{text[:2]}{'*' * (length - 3)}{text[-1:]}"
     return f"{text[:4]}****{text[-2:]}"
 
 
+def _window_around_span(text: str, span_start: int, span_end: int, max_length: int) -> str:
+    """围绕指定区间截取不超过 max_length 的脱敏上下文窗口。"""
+    if len(text) <= max_length:
+        return text
+    span_len = max(1, span_end - span_start)
+    if span_len >= max_length:
+        return text[span_start : span_start + max(1, max_length - 3)] + "..."
+    half = max(10, (max_length - span_len - 6) // 2)
+    start = max(0, span_start - half)
+    end = min(len(text), span_end + half)
+    # 尽量填满可用预算
+    if end - start < max_length - 6:
+        extra = (max_length - 6) - (end - start)
+        if start == 0:
+            end = min(len(text), end + extra)
+        elif end == len(text):
+            start = max(0, start - extra)
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(text) else ""
+    return f"{prefix}{text[start:end]}{suffix}"
+
+
 def mask_snippet(line: str, match_text: str, max_length: int = 120) -> str:
-    """将整行上下文中的命中片段替换为掩码，并截断超长行。"""
+    """将整行上下文中的单个命中片段替换为掩码，并截断超长行。"""
     masked = mask_value(match_text)
     sanitized = line.replace(match_text, masked) if match_text else line
     sanitized = sanitized.strip()
@@ -63,12 +88,76 @@ def mask_snippet(line: str, match_text: str, max_length: int = 120) -> str:
     pos = sanitized.find(masked)
     if pos < 0:
         return sanitized[: max_length - 3] + "..."
-    half = max(10, (max_length - len(masked) - 6) // 2)
-    start = max(0, pos - half)
-    end = min(len(sanitized), pos + len(masked) + half)
-    prefix = "..." if start > 0 else ""
-    suffix = "..." if end < len(sanitized) else ""
-    return f"{prefix}{sanitized[start:end]}{suffix}"
+    return _window_around_span(sanitized, pos, pos + len(masked), max_length)
+
+
+def mask_line_spans(
+    line: str,
+    spans: Sequence[tuple[int, int, str]],
+    max_length: int = 120,
+) -> list[str]:
+    """将同一行内的全部命中按区间一次性脱敏，再围绕各命中截取上下文窗口。
+
+    通过先合并重叠区间并按 [start, end) 倒序替换，确保同行任意其他明文密钥
+    均不会出现在任一条 Finding 的 masked_snippet 中。
+    """
+    if not spans:
+        return []
+
+    line_len = len(line)
+    # 1. 归一化区间并按起始位置排序后合并重叠区，防止极端部分重叠残留明文
+    indexed = sorted(
+        (
+            (max(0, min(start, line_len)), max(0, min(end, line_len)), text, idx)
+            for idx, (start, end, text) in enumerate(spans)
+        ),
+        key=lambda item: (item[0], -item[1]),
+    )
+
+    merged: list[list[Any]] = []
+    for start, end, text, orig_idx in indexed:
+        if end < start:
+            end = start
+        if merged and start < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+            merged[-1][2] = line[merged[-1][0] : merged[-1][1]]
+            merged[-1][3].append(orig_idx)
+        else:
+            merged.append([start, end, text or line[start:end], [orig_idx]])
+
+    # 2. 按 [start, end) 倒序一次性替换得到全脱敏整行，并记录每段在脱敏行中的偏移
+    sanitized = line
+    replacements: list[tuple[int, int, str, list[int]]] = []
+    for start, end, raw_seg, orig_indices in merged:
+        replacements.append((start, end, mask_value(raw_seg), orig_indices))
+
+    for start, end, masked_seg, _ in reversed(replacements):
+        sanitized = sanitized[:start] + masked_seg + sanitized[end:]
+
+    # 3. 计算每个合并区间在 sanitized（及 strip 后）的精确起止位置
+    leading_ws = len(sanitized) - len(sanitized.lstrip())
+    sanitized_stripped = sanitized.strip()
+    stripped_len = len(sanitized_stripped)
+
+    delta = 0
+    span_positions: dict[int, tuple[int, int]] = {}
+    for start, end, masked_seg, orig_indices in replacements:
+        new_start = start + delta - leading_ws
+        new_end = new_start + len(masked_seg)
+        clamped_start = max(0, min(new_start, stripped_len))
+        clamped_end = max(clamped_start, min(new_end, stripped_len))
+        for orig_idx in orig_indices:
+            span_positions[orig_idx] = (clamped_start, clamped_end)
+        delta += len(masked_seg) - (end - start)
+
+    # 4. 为每条原始命中围绕其脱敏区间截取 max_length 窗口
+    snippets: list[str] = []
+    for orig_idx in range(len(spans)):
+        pos_start, pos_end = span_positions[orig_idx]
+        snippets.append(
+            _window_around_span(sanitized_stripped, pos_start, pos_end, max_length)
+        )
+    return snippets
 
 
 @dataclass(frozen=True)
@@ -89,6 +178,7 @@ class Finding:
     refs: tuple[str, ...] = ()
     deleted_in_head: bool = False
     entropy: float | None = None
+    end_column: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为仅含脱敏数据的字典。"""
@@ -188,6 +278,9 @@ DEFAULT_IGNORED_DIRS: tuple[str, ...] = (
 )
 
 
+DEFAULT_EXCLUDE_REF_PREFIXES: tuple[str, ...] = ("refs/orca/checkpoints/",)
+
+
 @dataclass
 class ScanConfig:
     """扫描器运行时配置。"""
@@ -208,3 +301,6 @@ class ScanConfig:
     ignore_patterns: list[str] = field(default_factory=list)
     respect_ignore_file: bool = True
     include_refs: bool = True
+    check_commit_identities: bool = True
+    exclude_ref_prefixes: tuple[str, ...] = DEFAULT_EXCLUDE_REF_PREFIXES
+    git_timeout_seconds: float = 300.0

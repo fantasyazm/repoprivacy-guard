@@ -5,8 +5,13 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from repoprivacy_guard.models import ScanConfig
-from repoprivacy_guard.scanner import scan_git_history, scan_path, scan_staged
+from repoprivacy_guard.models import ScanConfig, Severity
+from repoprivacy_guard.scanner import (
+    _is_residual_ref,
+    scan_git_history,
+    scan_path,
+    scan_staged,
+)
 
 
 def _join(*parts: str) -> str:
@@ -123,3 +128,121 @@ def test_scan_git_history_catches_deleted_file_secret_and_refs(tmp_path: Path) -
     assert "refs/original/refs/heads/main" in finding.refs
     assert leaked_key not in finding.masked_match
     assert leaked_key not in finding.masked_snippet
+
+
+def test_m01_non_ascii_paths_with_ignore_staged_and_history(tmp_path: Path) -> None:
+    """M-01 回归：中文路径在 core.quotePath=true 下仍能正确解析、遵守 ignore 且准确标注 deleted_in_head。"""
+    repo = _init_temp_repo(tmp_path)
+    # 显式开启 core.quotePath=true 复现默认 Git 行为
+    _git(repo, "config", "core.quotePath", "true")
+
+    (repo / ".repoprivacyignore").write_text("配置目录/忽略密钥.txt\n", encoding="utf-8")
+    cn_dir = repo / "配置目录"
+    cn_dir.mkdir()
+    key_ignored = _join("AKIA", "1111222233334444")
+    key_kept = _join("AKIA", "5555666677778888")
+
+    (cn_dir / "忽略密钥.txt").write_text(f"k={key_ignored}\n", encoding="utf-8")
+    (cn_dir / "有效文件.txt").write_text(f"k={key_kept}\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+
+    staged = scan_staged(repo)
+    assert len(staged.findings) == 1
+    assert staged.findings[0].file_path == "配置目录/有效文件.txt"
+
+    _git(repo, "commit", "-m", "add chinese path files")
+    hist = scan_git_history(repo)
+    assert len(hist.findings) == 1
+    assert hist.findings[0].file_path == "配置目录/有效文件.txt"
+    assert hist.findings[0].deleted_in_head is False
+
+
+def test_m02_merge_commit_conflict_resolution_secret_detected(tmp_path: Path) -> None:
+    """M-02 回归：Merge Commit 冲突解决时新引入的密钥必须被 scan_git_history 检出且无重复。"""
+    repo = _init_temp_repo(tmp_path)
+    (repo / "shared.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "shared.txt")
+    _git(repo, "commit", "-m", "base commit")
+
+    _git(repo, "checkout", "-b", "feature")
+    (repo / "shared.txt").write_text("feature side\n", encoding="utf-8")
+    _git(repo, "add", "shared.txt")
+    _git(repo, "commit", "-m", "feature change")
+
+    _git(repo, "checkout", "main")
+    (repo / "shared.txt").write_text("main side\n", encoding="utf-8")
+    _git(repo, "add", "shared.txt")
+    _git(repo, "commit", "-m", "main change")
+
+    # 触发合并冲突，并在解决冲突时写入密钥
+    merge_proc = subprocess.run(
+        ["git", "-C", str(repo), "merge", "feature"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert merge_proc.returncode != 0
+
+    merge_secret = _join("AKIA", "MERGE1234567890A")
+    (repo / "shared.txt").write_text(f"resolved={merge_secret}\n", encoding="utf-8")
+    _git(repo, "add", "shared.txt")
+    _git(repo, "commit", "-m", "resolve merge conflict")
+    merge_sha = _git(repo, "rev-parse", "HEAD")
+
+    # 下一提交移除该密钥
+    (repo / "shared.txt").write_text("clean now\n", encoding="utf-8")
+    _git(repo, "add", "shared.txt")
+    _git(repo, "commit", "-m", "remove key after merge")
+
+    hist = scan_git_history(repo)
+    aws_hits = [f for f in hist.findings if f.rule_id == "AWS_ACCESS_KEY"]
+    assert len(aws_hits) == 1
+    assert aws_hits[0].commit == merge_sha[:12]
+    assert aws_hits[0].file_path == "shared.txt"
+    assert merge_secret not in aws_hits[0].masked_snippet
+
+
+def test_m04_commit_identities_residual_refs_and_binary_skipped_count(tmp_path: Path) -> None:
+    """M-04 / m-04 回归：扫描 Author/Committer 身份、识别扩展残留引用并准确计数历史二进制跳过。"""
+    repo = _init_temp_repo(tmp_path)
+    private_email = _join("realdev", "@", "private-corp.io")
+    _git(repo, "config", "user.name", "SecretCodenameAuthor")
+    _git(repo, "config", "user.email", private_email)
+
+    (repo / "data.bin").write_bytes(b"\x00\x01\x02\x03binarypayload")
+    (repo / "ok.txt").write_text("hello\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "add binary and text")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    # 创建检查点与 replace/notes 残留引用
+    _git(repo, "update-ref", "refs/orca/checkpoints/demo/turn-1", head_sha)
+    _git(repo, "update-ref", "refs/replace/demo", head_sha)
+    _git(repo, "update-ref", "refs/notes/commits", head_sha)
+
+    assert _is_residual_ref("refs/orca/checkpoints/demo/turn-1") is True
+    assert _is_residual_ref("refs/replace/demo") is True
+    assert _is_residual_ref("refs/notes/commits") is True
+
+    cfg = ScanConfig(custom_keywords=["SecretCodenameAuthor"])
+    hist = scan_git_history(repo, config=cfg)
+
+    # 二进制文件必须计入 skipped_files（m-04）
+    assert hist.skipped_files >= 1
+    # 残留引用列表应包含三类新增引用
+    residual = hist.metadata.get("residual_refs", [])
+    assert "refs/orca/checkpoints/demo/turn-1" in residual
+    assert "refs/replace/demo" in residual
+    assert "refs/notes/commits" in residual
+
+    # Author/Committer 应检出 EMAIL_ADDRESS 与 CUSTOM_KEYWORD
+    ident_hits = [f for f in hist.findings if f.file_path.startswith("commit-identity:")]
+    ident_rules = {f.rule_id for f in ident_hits}
+    assert "EMAIL_ADDRESS" in ident_rules
+    assert "CUSTOM_KEYWORD" in ident_rules
+    assert any(f.severity == Severity.BLOCKER for f in ident_hits)
+
+    # 加入邮箱白名单并关闭自定义词后身份扫描应为 0
+    cfg_clean = ScanConfig(allowed_emails={private_email})
+    hist_clean = scan_git_history(repo, config=cfg_clean)
+    assert [f for f in hist_clean.findings if f.file_path.startswith("commit-identity:")] == []
