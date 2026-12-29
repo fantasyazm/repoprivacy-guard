@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from repoprivacy_guard.mcp_server import (
     JSONRPC_INVALID_PARAMS,
     JSONRPC_INVALID_REQUEST,
@@ -18,6 +20,7 @@ from repoprivacy_guard.mcp_server import (
     MCPPrivacyServer,
     run_stdio_server,
 )
+from repoprivacy_guard.scanner import scan_git_history, scan_staged
 
 
 def _join(*parts: str) -> str:
@@ -440,3 +443,154 @@ def test_b01_and_m08_mcp_param_validation_and_same_line_masking(tmp_path: Path) 
     payload_text = resp["result"]["content"][0]["text"]
     assert aws_key not in payload_text
     assert pwd not in payload_text
+
+
+def test_b02_gitdir_pointer_and_link_escape_blocked(tmp_path: Path) -> None:
+    """B-02 残余回归：阻断 .git 文件 gitdir:（绝对/相对路径）及 .git 联接指向外部仓库，放行边界内合法 gitdir。"""
+    outside_repo = tmp_path / "outside_repo"
+    outside_repo.mkdir()
+    outside_email = _join("outside", "@", "corp.internal")
+    outside_secret = _join("AKIA", "OUTSIDE012345678")
+    outside_filename = "secret_outside.txt"
+    subprocess.run(
+        ["git", "-C", str(outside_repo), "init", "-b", "main"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(outside_repo), "config", "user.name", "OutsideDev"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(outside_repo), "config", "user.email", outside_email],
+        check=True,
+        capture_output=True,
+    )
+    (outside_repo / outside_filename).write_text(f"key={outside_secret}\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(outside_repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(outside_repo), "commit", "-m", "outside secret commit"],
+        check=True,
+        capture_output=True,
+    )
+
+    allowed_root = tmp_path / "allowed_root"
+    allowed_root.mkdir()
+
+    # 1. 绝对路径 gitdir: 指向边界外仓库
+    trap_abs = allowed_root / "trap_abs"
+    trap_abs.mkdir()
+    (trap_abs / ".git").write_text(
+        f"gitdir: {(outside_repo / '.git').resolve()}\n",
+        encoding="utf-8",
+    )
+
+    # 2. 相对路径 gitdir: 指向边界外仓库
+    trap_rel = allowed_root / "trap_rel"
+    trap_rel.mkdir()
+    (trap_rel / ".git").write_text("gitdir: ../../outside_repo/.git\n", encoding="utf-8")
+
+    # 3. .git 目录本身通过 NTFS Junction / POSIX symlink 指向边界外仓库
+    trap_link = allowed_root / "trap_link"
+    trap_link.mkdir()
+    trap_link_git = trap_link / ".git"
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(trap_link_git), str(outside_repo / ".git")],
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, "无法创建测试用 .git 目录联接"
+    else:
+        os.symlink(outside_repo / ".git", trap_link_git)
+
+    # 4. allowed_root 内部合法仓库及合法内部 gitdir: 指向
+    inside_repo = allowed_root / "inside_repo"
+    inside_repo.mkdir()
+    inside_secret = _join("AKIA", "INSIDE9988776655")
+    subprocess.run(
+        ["git", "-C", str(inside_repo), "init", "-b", "main"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(inside_repo), "config", "user.name", "TestBot"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(inside_repo), "config", "user.email", "testbot@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    (inside_repo / "inside.txt").write_text(f"key={inside_secret}\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(inside_repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(inside_repo), "commit", "-m", "inside commit"],
+        check=True,
+        capture_output=True,
+    )
+
+    inside_gitfile = allowed_root / "inside_gitfile"
+    inside_gitfile.mkdir()
+    (inside_gitfile / ".git").write_text("gitdir: ../inside_repo/.git\n", encoding="utf-8")
+
+    server = MCPPrivacyServer(allowed_root=allowed_root)
+
+    try:
+        # 直接调用 scan_git_history 与 scan_staged 均必须抛出 PermissionError
+        for trap_dir in (trap_abs, trap_rel, trap_link):
+            with pytest.raises(PermissionError):
+                scan_git_history(trap_dir, allowed_root=allowed_root)
+            with pytest.raises(PermissionError):
+                scan_staged(trap_dir, allowed_root=allowed_root)
+
+        # 通过 MCP Server 调用 scan_git_history 均返回 isError=True，且不泄露外部内容或宿主机路径
+        for idx, rel_name in enumerate(("trap_abs", "trap_rel", "trap_link"), start=101):
+            resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": idx,
+                    "method": "tools/call",
+                    "params": {"name": "scan_git_history", "arguments": {"repo_path": rel_name}},
+                }
+            )
+            assert resp is not None
+            assert resp["result"]["isError"] is True
+            err_text = resp["result"]["content"][0]["text"]
+            assert "边界" in err_text
+            assert outside_secret not in err_text
+            assert outside_filename not in err_text
+            assert "OutsideDev" not in err_text
+            assert str(tmp_path.resolve()) not in err_text
+            assert str(allowed_root.resolve()) not in err_text
+            assert str(outside_repo.resolve()) not in err_text
+
+        # allowed_root 内部合法仓库与合法内部 gitdir: 仍可正常扫描
+        for idx, rel_name in enumerate(("inside_repo", "inside_gitfile"), start=111):
+            ok_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": idx,
+                    "method": "tools/call",
+                    "params": {"name": "scan_git_history", "arguments": {"repo_path": rel_name}},
+                }
+            )
+            assert ok_resp is not None
+            assert ok_resp["result"]["isError"] is False
+            ok_text = ok_resp["result"]["content"][0]["text"]
+            assert inside_secret not in ok_text
+            ok_data = json.loads(ok_text)
+            assert ok_data["summary"]["total"] == 1
+            assert ok_data["findings"][0]["rule_id"] == "AWS_ACCESS_KEY"
+            assert ok_data["findings"][0]["file_path"] == "inside.txt"
+    finally:
+        if os.name == "nt" and trap_link_git.exists():
+            subprocess.run(
+                ["cmd", "/c", "rmdir", str(trap_link_git)],
+                capture_output=True,
+                check=False,
+            )
+        elif trap_link_git.is_symlink():
+            trap_link_git.unlink()
