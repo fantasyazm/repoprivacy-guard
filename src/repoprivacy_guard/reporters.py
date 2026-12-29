@@ -2,21 +2,72 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from typing import Any
+from urllib.parse import quote
 
 from . import __version__
-from .models import ScanResult, Severity
+from .models import Finding, ScanResult, Severity
 from .rules import BUILTIN_RULES, EXTRA_RULE_CATALOG
 
 SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json"
-TOOL_INFO_URI = "https://github.com/repoprivacy-guard/repoprivacy-guard"
+TOOL_INFO_URI = "https://github.com/fantasyazm/repoprivacy-guard"
 
 _SARIF_LEVEL_MAP: dict[Severity, str] = {
     Severity.BLOCKER: "error",
     Severity.MAJOR: "warning",
     Severity.MINOR: "note",
 }
+
+
+def _to_pascal_case(name: str) -> str:
+    """将规则展示名称规范化为无空格 PascalCase（符合 SARIF driver.rules[].name 规范）。"""
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", name):
+        return name
+    parts = [part for part in re.split(r"[^A-Za-z0-9]+", name) if part]
+    if not parts:
+        return "Rule"
+    return "".join(part[0].upper() + part[1:] for part in parts)
+
+
+def _encode_sarif_uri(file_path: str) -> tuple[str, list[dict[str, str]] | None]:
+    """生成符合 RFC 3986 的 SARIF artifactLocation.uri，并为虚拟来源附加 logicalLocations。"""
+    normalized = file_path.replace("\\", "/")
+
+    if normalized == "<text>":
+        return "virtual/text", [{"name": "<text>", "kind": "text"}]
+
+    if normalized.startswith("commit-message:"):
+        sha = normalized.split(":", 1)[1]
+        safe_sha = quote(sha, safe="-_.~")
+        return (
+            f"virtual/commit-message/{safe_sha}",
+            [{"name": normalized, "kind": "commit-message"}],
+        )
+
+    if normalized.startswith("commit-identity:"):
+        sha = normalized.split(":", 1)[1]
+        safe_sha = quote(sha, safe="-_.~")
+        return (
+            f"virtual/commit-identity/{safe_sha}",
+            [{"name": normalized, "kind": "commit-identity"}],
+        )
+
+    if normalized == "git-refs":
+        return "virtual/git-refs", [{"name": "git-refs", "kind": "git-refs"}]
+
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    encoded_uri = quote(normalized, safe="/-_.~")
+    return encoded_uri, None
+
+
+def _compute_partial_fingerprint(item: Finding) -> str:
+    """计算稳定的脱敏指征哈希，用于 GitHub Code Scanning PR 告警去重。"""
+    raw = f"{item.rule_id}|{item.file_path}|{item.line}|{item.masked_match}|{item.commit or ''}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
 def format_text(result: ScanResult, fail_on: Severity = Severity.BLOCKER) -> str:
@@ -83,14 +134,14 @@ def format_json(result: ScanResult) -> str:
 def build_sarif_dict(result: ScanResult) -> dict[str, Any]:
     """构建兼容 GitHub Code Scanning 的 SARIF v2.1.0 字典对象。"""
     rules_descriptor: list[dict[str, Any]] = []
-    seen_rules: set[str] = set()
+    rule_index_map: dict[str, int] = {}
 
     for rule in BUILTIN_RULES:
-        seen_rules.add(rule.rule_id)
+        rule_index_map[rule.rule_id] = len(rules_descriptor)
         rules_descriptor.append(
             {
                 "id": rule.rule_id,
-                "name": rule.name,
+                "name": _to_pascal_case(rule.name),
                 "shortDescription": {"text": rule.message},
                 "help": {"text": rule.remediation},
                 "defaultConfiguration": {"level": _SARIF_LEVEL_MAP[rule.severity]},
@@ -103,14 +154,14 @@ def build_sarif_dict(result: ScanResult) -> dict[str, Any]:
 
     for extra in EXTRA_RULE_CATALOG:
         rule_id = extra["rule_id"]
-        if rule_id in seen_rules:
+        if rule_id in rule_index_map:
             continue
-        seen_rules.add(rule_id)
         sev = Severity.parse(extra["severity"])
+        rule_index_map[rule_id] = len(rules_descriptor)
         rules_descriptor.append(
             {
                 "id": rule_id,
-                "name": extra["name"],
+                "name": _to_pascal_case(extra["name"]),
                 "shortDescription": {"text": extra["message"]},
                 "help": {"text": extra["remediation"]},
                 "defaultConfiguration": {"level": _SARIF_LEVEL_MAP[sev]},
@@ -123,7 +174,31 @@ def build_sarif_dict(result: ScanResult) -> dict[str, Any]:
 
     sarif_results: list[dict[str, Any]] = []
     for item in result.findings:
-        uri = item.file_path.replace("\\", "/")
+        if item.rule_id not in rule_index_map:
+            rule_index_map[item.rule_id] = len(rules_descriptor)
+            rules_descriptor.append(
+                {
+                    "id": item.rule_id,
+                    "name": _to_pascal_case(item.rule_name or item.rule_id),
+                    "shortDescription": {"text": item.message},
+                    "help": {"text": item.remediation},
+                    "defaultConfiguration": {"level": _SARIF_LEVEL_MAP[item.severity]},
+                    "properties": {
+                        "severity": item.severity.value,
+                        "tags": ["security", "privacy"],
+                    },
+                }
+            )
+
+        uri, logical_locations = _encode_sarif_uri(item.file_path)
+        start_line = max(1, item.line)
+        start_col = max(1, item.column)
+        end_col = (
+            max(start_col + 1, item.end_column)
+            if item.end_column is not None
+            else start_col + max(1, len(item.masked_match))
+        )
+
         properties: dict[str, Any] = {
             "severity": item.severity.value,
             "maskedMatch": item.masked_match,
@@ -137,25 +212,32 @@ def build_sarif_dict(result: ScanResult) -> dict[str, Any]:
         if item.entropy is not None:
             properties["entropy"] = round(item.entropy, 3)
 
+        location_entry: dict[str, Any] = {
+            "physicalLocation": {
+                "artifactLocation": {"uri": uri},
+                "region": {
+                    "startLine": start_line,
+                    "startColumn": start_col,
+                    "endColumn": end_col,
+                    "snippet": {"text": item.masked_snippet},
+                },
+            }
+        }
+        if logical_locations is not None:
+            location_entry["logicalLocations"] = logical_locations
+
         sarif_results.append(
             {
                 "ruleId": item.rule_id,
+                "ruleIndex": rule_index_map[item.rule_id],
                 "level": _SARIF_LEVEL_MAP[item.severity],
                 "message": {
                     "text": f"{item.message}（脱敏命中: {item.masked_match}）",
                 },
-                "locations": [
-                    {
-                        "physicalLocation": {
-                            "artifactLocation": {"uri": uri},
-                            "region": {
-                                "startLine": max(1, item.line),
-                                "startColumn": max(1, item.column),
-                                "snippet": {"text": item.masked_snippet},
-                            },
-                        }
-                    }
-                ],
+                "locations": [location_entry],
+                "partialFingerprints": {
+                    "primaryLocationLineHash": _compute_partial_fingerprint(item),
+                },
                 "properties": properties,
             }
         )

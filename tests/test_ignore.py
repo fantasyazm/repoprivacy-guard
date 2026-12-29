@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
-from repoprivacy_guard.ignore import IgnoreMatcher, parse_inline_ignore
+from repoprivacy_guard.ignore import IgnoreMatcher, _glob_match, parse_inline_ignore
 from repoprivacy_guard.scanner import scan_path, scan_text
 
 
@@ -89,3 +90,30 @@ def test_workspace_respects_repoprivacyignore(tmp_path: Path) -> None:
     assert result.findings == []
     assert result.scanned_files == 2
     assert result.skipped_files == 1
+
+
+def test_b03_inline_ignore_no_redos_on_long_whitespace() -> None:
+    """B-03 回归：800+ 及 6000+ 空格的畸形行内 ignore 注释必须毫秒级返回（无 ReDoS）。"""
+    for count in (800, 6000):
+        payload = "# repoprivacy: ignore" + (" " * count) + "!"
+        start = time.perf_counter()
+        assert parse_inline_ignore(payload) is None
+        elapsed = time.perf_counter() - start
+        assert elapsed < 0.1, f"{count} 空格耗时过长: {elapsed:.4f}s"
+
+    # 合法注释（含 /* ... */ 与 <!-- ... -->）仍能正常解析
+    d_block = parse_inline_ignore("x = 1 /* repoprivacy: ignore[EMAIL_ADDRESS] */")
+    assert d_block is not None and d_block.ignores("EMAIL_ADDRESS")
+    d_html = parse_inline_ignore("<!-- repoprivacy: ignore -->")
+    assert d_html is not None and d_html.ignore_all
+
+
+def test_m03_glob_match_collapses_repeated_double_stars() -> None:
+    """m-03 回归：连续 **/** 模式在深层不匹配路径上不得出现指数回溯。"""
+    pattern = "**/" * 12 + "target.txt"
+    deep_path = "/".join(f"d{i}" for i in range(30)) + "/other.txt"
+    start = time.perf_counter()
+    assert _glob_match(deep_path, pattern) is False
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.05, f"glob 匹配耗时过长: {elapsed:.4f}s"
+    assert _glob_match("a/b/c/target.txt", pattern) is True

@@ -124,6 +124,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="跳过 git show-ref 引用列表扫描",
     )
+    p_history.add_argument(
+        "--skip-commit-identities",
+        action="store_true",
+        help="跳过 Commit Author/Committer 姓名与邮箱检测",
+    )
+    p_history.add_argument(
+        "--exclude-ref-prefix",
+        action="append",
+        default=None,
+        help="排除指定前缀的 Git 引用（可多次指定；传入空字符串可关闭默认排除）",
+    )
     _add_common_scan_options(p_history)
 
     # check-text
@@ -262,6 +273,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             target = Path(args.path)
             base_dir = target if target.is_dir() else target.parent
             config = _build_effective_config(args, base_dir=base_dir)
+            if args.skip_commit_identities:
+                config.check_commit_identities = False
+            if args.exclude_ref_prefix is not None:
+                cleaned_prefixes = tuple(
+                    p.strip() for p in args.exclude_ref_prefix if p.strip()
+                )
+                config.exclude_ref_prefixes = cleaned_prefixes
             include_refs = False if args.no_refs else config.include_refs
             result = scan_git_history(
                 target,

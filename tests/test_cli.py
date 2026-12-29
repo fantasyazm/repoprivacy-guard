@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -105,3 +106,47 @@ def test_cli_check_text_stdin_via_subprocess() -> None:
     payload = json.loads(proc.stdout)
     assert payload["summary"]["total"] == 1
     assert payload["findings"][0]["rule_id"] == "AWS_ACCESS_KEY"
+
+
+def test_m07_cli_double_dash_and_action_yml_hardening(tmp_path: Path) -> None:
+    """M-07 回归：CLI 支持 -- 选项终止符，且 action.yml 防止 GITHUB_OUTPUT 换行注入与 - 开头选项注入。"""
+    # 1. CLI 支持 -- 分隔符传递特殊目录名
+    weird_dir = tmp_path / "-weird-target"
+    weird_dir.mkdir()
+    (weird_dir / "clean.txt").write_text("ok\n", encoding="utf-8")
+    assert main(["scan", "--fail-on", "blocker", "--", str(weird_dir)]) == EXIT_OK
+
+    # 2. 结构校验 action.yml 安全加固措施
+    repo_root = Path(__file__).resolve().parents[1]
+    action_text = (repo_root / "action.yml").read_text(encoding="utf-8")
+    assert 'ACTION_PATH: ${{ github.action_path }}' in action_text
+    assert 'pip install --no-cache-dir "$ACTION_PATH"' in action_text
+    assert 'if [[ "$RPG_PATH" == -* ]]; then' in action_text
+    assert 'ARGS+=("--" "$RPG_PATH")' in action_text
+    assert "sarif_file<<$EOF_DELIM" in action_text
+
+    # 3. 若本机存在 bash，直接脚本级实测换行注入与 '-' 开头 path 均被退出码 2 拒绝
+    bash_bin = shutil.which("bash")
+    if bash_bin:
+        guard_script = (
+            'for val in "$RPG_PATH" "$RPG_SARIF_FILE"; do '
+            'if [[ "$val" == *$\'\\n\'* || "$val" == *$\'\\r\'* ]]; then exit 2; fi; '
+            "done; "
+            'if [[ "$RPG_PATH" == -* ]]; then exit 2; fi; '
+            "exit 0"
+        )
+        proc_nl = subprocess.run(
+            [bash_bin, "-c", guard_script],
+            env={"RPG_PATH": ".", "RPG_SARIF_FILE": "out.sarif\ninjected=1"},
+            capture_output=True,
+            check=False,
+        )
+        assert proc_nl.returncode == 2
+
+        proc_dash = subprocess.run(
+            [bash_bin, "-c", guard_script],
+            env={"RPG_PATH": "--no-entropy", "RPG_SARIF_FILE": ""},
+            capture_output=True,
+            check=False,
+        )
+        assert proc_dash.returncode == 2
