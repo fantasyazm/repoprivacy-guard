@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev tools
+        shell: bash
+        run: |
+          python -X utf8 -m pip install --upgrade pip
+          python -X utf8 -m pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        shell: bash
+        run: ruff check .
+
+      - name: Run pytest
+        shell: bash
+        run: python -X utf8 -m pytest -v
+
+      - name: Self-scan workspace
+        shell: bash
+        run: repoprivacy-guard scan . --fail-on minor
+
+      - name: Self-scan git history
+        shell: bash
+        run: repoprivacy-guard scan-history . --fail-on minor

@@ -1,0 +1,17 @@
+- id: repoprivacy-guard-staged
+  name: repoprivacy-guard (staged diff)
+  description: 提交前自动扫描 Git 暂存区中的隐私信息、密钥、私钥与本机绝对路径
+  entry: repoprivacy-guard scan-staged --fail-on blocker
+  language: python
+  pass_filenames: false
+  always_run: true
+  stages: [pre-commit]
+
+- id: repoprivacy-guard-scan
+  name: repoprivacy-guard (workspace)
+  description: 全量扫描当前仓库工作区中的隐私信息与硬编码密钥
+  entry: repoprivacy-guard scan . --fail-on blocker
+  language: python
+  pass_filenames: false
+  always_run: true
+  stages: [pre-push]

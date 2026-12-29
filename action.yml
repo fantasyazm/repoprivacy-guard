@@ -1,0 +1,88 @@
+name: "repoprivacy-guard"
+description: "发布前扫描仓库中的隐私信息、密钥/Token、私钥、本机绝对路径与 Git 全历史残留。"
+author: "Fantasy"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  path:
+    description: "待扫描的目录、文件或 Git 仓库路径"
+    required: false
+    default: "."
+  mode:
+    description: "扫描模式：workspace | staged | history"
+    required: false
+    default: "workspace"
+  config:
+    description: "可选的 repoprivacy.toml 配置文件路径"
+    required: false
+    default: ""
+  fail-on:
+    description: "阻断级别：blocker | major | minor"
+    required: false
+    default: "blocker"
+  format:
+    description: "终端输出格式：text | json | sarif"
+    required: false
+    default: "text"
+  sarif-file:
+    description: "可选，将 SARIF v2.1.0 报告导出到指定文件路径（用于 GitHub Code Scanning）"
+    required: false
+    default: ""
+
+outputs:
+  exit-code:
+    description: "repoprivacy-guard 退出码（0=干净，1=命中阻断项，2=参数/环境错误）"
+    value: ${{ steps.run-scan.outputs.exit_code }}
+  sarif-file:
+    description: "已生成的 SARIF 文件路径（若配置了 sarif-file）"
+    value: ${{ steps.run-scan.outputs.sarif_file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install repoprivacy-guard
+      shell: bash
+      run: python -X utf8 -m pip install --no-cache-dir "${{ github.action_path }}"
+
+    - name: Run repoprivacy-guard
+      id: run-scan
+      shell: bash
+      env:
+        RPG_PATH: ${{ inputs.path }}
+        RPG_MODE: ${{ inputs.mode }}
+        RPG_CONFIG: ${{ inputs.config }}
+        RPG_FAIL_ON: ${{ inputs.fail-on }}
+        RPG_FORMAT: ${{ inputs.format }}
+        RPG_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        set +e
+        case "$RPG_MODE" in
+          workspace) SUBCMD="scan" ;;
+          staged) SUBCMD="scan-staged" ;;
+          history) SUBCMD="scan-history" ;;
+          *)
+            echo "Invalid mode: $RPG_MODE (expected workspace|staged|history)" >&2
+            exit 2
+            ;;
+        esac
+
+        ARGS=("$SUBCMD" "$RPG_PATH" "--fail-on" "$RPG_FAIL_ON" "--format" "$RPG_FORMAT")
+        if [ -n "$RPG_CONFIG" ]; then
+          ARGS+=("--config" "$RPG_CONFIG")
+        fi
+        if [ -n "$RPG_SARIF_FILE" ]; then
+          ARGS+=("--sarif-file" "$RPG_SARIF_FILE")
+        fi
+
+        repoprivacy-guard "${ARGS[@]}"
+        CODE=$?
+        echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+        echo "sarif_file=$RPG_SARIF_FILE" >> "$GITHUB_OUTPUT"
+        exit "$CODE"

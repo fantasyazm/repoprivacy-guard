@@ -1,0 +1,190 @@
+"""内置规则正负例、高熵检测、邮箱白名单与自定义敏感词单元测试。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from repoprivacy_guard.config import load_config
+from repoprivacy_guard.models import ScanConfig, Severity
+from repoprivacy_guard.rules import evaluate_line, shannon_entropy
+from repoprivacy_guard.scanner import scan_text
+
+
+def _join(*parts: str) -> str:
+    """动态拼接测试样例，确保测试文件静态内容不含字面敏感特征。"""
+    return "".join(parts)
+
+
+def test_builtin_secret_rules_positive_cases() -> None:
+    """验证所有内置密钥与私钥规则均可准确命中且严重级别正确。"""
+    samples = [
+        ("PEM_PRIVATE_KEY", Severity.BLOCKER, _join("-----", "BEGIN RSA PRIVATE KEY", "-----")),
+        ("AWS_ACCESS_KEY", Severity.BLOCKER, _join("aws_id = ", "AKIA", "9876543210ZYXWVU")),
+        (
+            "OPENAI_API_KEY",
+            Severity.BLOCKER,
+            _join("key = '", "sk-proj-", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4'"),
+        ),
+        (
+            "GITHUB_TOKEN",
+            Severity.BLOCKER,
+            _join("token = ", "ghp_", "AbCdEf1234567890GhIjKl1234567890MnOp"),
+        ),
+        (
+            "GITHUB_TOKEN",
+            Severity.BLOCKER,
+            _join("pat = ", "github_pat_", "11AABBCCDD22EEFFGG33HHIIJJ"),
+        ),
+        (
+            "SLACK_TOKEN",
+            Severity.BLOCKER,
+            _join("slack = ", "xoxb-", "123456789012-987654321098-AbCdEfGhIjKlMnOpQrStUvWx"),
+        ),
+        (
+            "GOOGLE_API_KEY",
+            Severity.BLOCKER,
+            _join("gkey = ", "AIza", "SyD9x8K7m6N5p4Q3r2S1t0U9v8W7x6Y5z4A"),
+        ),
+        (
+            "STRIPE_LIVE_KEY",
+            Severity.BLOCKER,
+            _join("stripe = ", "sk_live_", "51H8x9K2m3N4p5Q6r7S8t9U0v1W2x3Y4"),
+        ),
+        (
+            "STRIPE_TEST_KEY",
+            Severity.MAJOR,
+            _join("stripe_test = ", "sk_test_", "51H8x9K2m3N4p5Q6r7S8t9U0v1W2x3Y4"),
+        ),
+        (
+            "PLAINTEXT_PASSWORD",
+            Severity.BLOCKER,
+            _join("db_password = '", "S3cur3#P@ss987", "'"),
+        ),
+    ]
+    config = ScanConfig()
+    for expected_rule, expected_sev, line in samples:
+        matches = evaluate_line(line, config)
+        rule_ids = {m.rule_id for m in matches}
+        assert expected_rule in rule_ids, f"未命中预期规则 {expected_rule}: {matches}"
+        matched = next(m for m in matches if m.rule_id == expected_rule)
+        assert matched.severity == expected_sev
+
+
+def test_secret_placeholders_are_not_flagged() -> None:
+    """明显的文档占位符与环境变量引用不应触发误报。"""
+    safe_lines = [
+        "api_key = 'sk-test-EXAMPLE000000000000'",
+        "token = 'fake_token_example_value_here'",
+        "password = '${DB_PASSWORD}'",
+        "db_password = 'your_password'",
+        "secret_key = 'changeme'",
+        "password = 'aaaaaaaaaa'",
+    ]
+    config = ScanConfig()
+    for line in safe_lines:
+        assert evaluate_line(line, config) == [], f"占位示例被误报: {line}"
+
+
+def test_high_entropy_detection_and_exclusions() -> None:
+    """高熵检测应检出随机密钥字面量，并排除低熵、UUID、纯 SHA 与关闭状态。"""
+    random_secret = _join("Z9xQ4mK8pL2vR7wT", "3nB6jH1cF5yD8sA2")
+    assert shannon_entropy(random_secret) >= 4.2
+
+    line_hit = f'webhook_secret = "{random_secret}"'
+    matches = evaluate_line(line_hit, ScanConfig())
+    assert any(m.rule_id == "HIGH_ENTROPY_SECRET" for m in matches)
+
+    # 关闭高熵检测后不再命中
+    disabled_cfg = ScanConfig(enable_entropy=False)
+    assert evaluate_line(line_hit, disabled_cfg) == []
+
+    # 排除 UUID、40 位纯十六进制 SHA、低熵字符串
+    safe_lines = [
+        'access_token = "550e8400-e29b-41d4-a716-446655440000"',
+        'auth_token = "0123456789abcdef0123456789abcdef01234567"',
+        'api_token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+    ]
+    for safe in safe_lines:
+        assert evaluate_line(safe, ScanConfig()) == []
+
+
+def test_email_whitelist_behavior() -> None:
+    """邮箱检测应默认放行 example.com 等示例域名，并支持自定义域名与地址白名单。"""
+    private_email = _join("contact = ", "dev_ops", "@", "privatecorp.io")
+    assert any(m.rule_id == "EMAIL_ADDRESS" for m in evaluate_line(private_email, ScanConfig()))
+
+    # 默认白名单放行
+    assert evaluate_line("contact = alice@example.com", ScanConfig()) == []
+    assert evaluate_line("author = bot@users.noreply.github.com", ScanConfig()) == []
+
+    # 自定义域名白名单
+    cfg_domain = ScanConfig()
+    cfg_domain.allowed_email_domains.add("privatecorp.io")
+    assert evaluate_line(private_email, cfg_domain) == []
+
+    # 自定义精准邮箱白名单
+    cfg_addr = ScanConfig()
+    cfg_addr.allowed_emails.add(_join("dev_ops", "@", "privatecorp.io"))
+    assert evaluate_line(private_email, cfg_addr) == []
+
+
+def test_cn_mobile_phone_rule_and_toggle() -> None:
+    """中国大陆手机号应命中 major，支持开关控制且不误报长数字串。"""
+    phone_line = _join("mobile: ", "139", "87654321")
+    intl_phone = _join("tel: +86-", "186", "11223344")
+
+    matches = evaluate_line(phone_line, ScanConfig())
+    assert any(m.rule_id == "CN_MOBILE_PHONE" and m.severity == Severity.MAJOR for m in matches)
+    assert any(m.rule_id == "CN_MOBILE_PHONE" for m in evaluate_line(intl_phone, ScanConfig()))
+
+    # 12 位长数字或时间戳不应误报
+    assert evaluate_line("order_id = 13987654321099", ScanConfig()) == []
+
+    # 关闭规则开关
+    assert evaluate_line(phone_line, ScanConfig(enable_cn_phone=False)) == []
+
+
+def test_local_absolute_path_rule() -> None:
+    """本机绝对路径规则应覆盖 Windows/macOS/Linux 个人路径并排除 URL 与示例路径。"""
+    win_backslash = _join("path = '", chr(67), ":\\", "Users\\realdev\\repo\\a.py'")
+    win_slash = _join("path = '", chr(68), ":/", "workspace/project/config.json'")
+    macos_path = _join("root = '", "/", "Users/", "realdev/Projects/app'")
+    linux_path = _join("root = '", "/", "home/", "realdev/code/service'")
+
+    for sample in (win_backslash, win_slash, macos_path, linux_path):
+        matches = evaluate_line(sample, ScanConfig())
+        assert any(m.rule_id == "LOCAL_ABSOLUTE_PATH" for m in matches), f"未命中路径: {sample}"
+
+    # URL、系统路径、常见示例用户名不应误报
+    safe_lines = [
+        "url = 'https://docs.example.org/home/realdev/guide'",
+        "shebang = '#!/usr/bin/env python'",
+        "doc_path = '/Users/example/workspace/demo'",
+        "doc_home = '/home/alice/project'",
+    ]
+    for safe in safe_lines:
+        assert evaluate_line(safe, ScanConfig()) == [], f"安全路径被误报: {safe}"
+
+
+def test_custom_keywords_from_toml_and_file(tmp_path: Path) -> None:
+    """支持通过 repoprivacy.toml 与外部敏感词文件加载自定义阻断词条。"""
+    kw_file = tmp_path / "private_words.txt"
+    kw_file.write_text("# 注释行\nProjectPhoenixSecret\n\nInternalCodename99\n", encoding="utf-8")
+
+    toml_file = tmp_path / "repoprivacy.toml"
+    toml_file.write_text(
+        '[scan]\nfail_on = "major"\n\n'
+        '[rules]\ncustom_keyword_severity = "blocker"\n'
+        'custom_keywords = ["TopSecretAlias"]\n'
+        'custom_keywords_file = "private_words.txt"\n',
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path=toml_file)
+    assert config.fail_on == Severity.MAJOR
+    result = scan_text(
+        "note: topsecretalias and internalcodename99 mentioned here",
+        config=config,
+    )
+    assert len(result.findings) == 2
+    assert all(f.rule_id == "CUSTOM_KEYWORD" and f.severity == Severity.BLOCKER for f in result.findings)
