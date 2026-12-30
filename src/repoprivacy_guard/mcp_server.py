@@ -49,6 +49,22 @@ class _FrameParseError(ValueError):
         self.mode = mode
 
 
+_SCHEMA_CONFIG_PATH: dict[str, Any] = {
+    "type": "string",
+    "description": "可选的 repoprivacy.toml 配置文件路径。",
+}
+_SCHEMA_FAIL_ON: dict[str, Any] = {
+    "type": "string",
+    "enum": ["blocker", "major", "minor"],
+    "description": "评估阻断状态的最低严重级别，默认 blocker。",
+}
+_SCHEMA_MAX_FINDINGS: dict[str, Any] = {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": MAX_FINDINGS_UPPER,
+    "description": "返回的最大命中条数上限（默认 100）。",
+}
+
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "scan_path",
@@ -63,21 +79,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "待扫描目录或文件路径（必须在允许的根目录边界内）。",
                 },
-                "config_path": {
-                    "type": "string",
-                    "description": "可选的 repoprivacy.toml 配置文件路径。",
-                },
-                "fail_on": {
-                    "type": "string",
-                    "enum": ["blocker", "major", "minor"],
-                    "description": "评估阻断状态的最低严重级别，默认 blocker。",
-                },
-                "max_findings": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_FINDINGS_UPPER,
-                    "description": "返回的最大命中条数上限（默认 100）。",
-                },
+                "config_path": _SCHEMA_CONFIG_PATH,
+                "fail_on": _SCHEMA_FAIL_ON,
+                "max_findings": _SCHEMA_MAX_FINDINGS,
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -105,21 +109,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": "是否同时扫描 git show-ref 引用列表，默认 true。",
                 },
-                "config_path": {
-                    "type": "string",
-                    "description": "可选的 repoprivacy.toml 配置文件路径。",
-                },
-                "fail_on": {
-                    "type": "string",
-                    "enum": ["blocker", "major", "minor"],
-                    "description": "评估阻断状态的最低严重级别，默认 blocker。",
-                },
-                "max_findings": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_FINDINGS_UPPER,
-                    "description": "返回的最大命中条数上限（默认 100）。",
-                },
+                "config_path": _SCHEMA_CONFIG_PATH,
+                "fail_on": _SCHEMA_FAIL_ON,
+                "max_findings": _SCHEMA_MAX_FINDINGS,
             },
             "required": ["repo_path"],
             "additionalProperties": False,
@@ -136,34 +128,16 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "maxLength": MAX_CHECK_TEXT_CHARS,
                     "description": "待扫描的纯文本内容。",
                 },
-                "source": {
-                    "type": "string",
-                    "description": "逻辑来源名称，默认 <text>。",
-                },
-                "enable_cn_phone": {
-                    "type": "boolean",
-                    "description": "是否启用中国大陆手机号检测，默认 true。",
-                },
-                "enable_entropy": {
-                    "type": "boolean",
-                    "description": "是否启用高熵密钥字符串检测，默认 true。",
-                },
+                "source": {"type": "string", "description": "逻辑来源名称，默认 <text>。"},
+                "enable_cn_phone": {"type": "boolean", "description": "是否启用中国大陆手机号检测，默认 true。"},
+                "enable_entropy": {"type": "boolean", "description": "是否启用高熵密钥字符串检测，默认 true。"},
                 "allow_domains": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "追加允许的邮箱域名白名单。",
                 },
-                "fail_on": {
-                    "type": "string",
-                    "enum": ["blocker", "major", "minor"],
-                    "description": "评估阻断状态的最低严重级别，默认 blocker。",
-                },
-                "max_findings": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_FINDINGS_UPPER,
-                    "description": "返回的最大命中条数上限（默认 100）。",
-                },
+                "fail_on": _SCHEMA_FAIL_ON,
+                "max_findings": _SCHEMA_MAX_FINDINGS,
             },
             "required": ["text"],
             "additionalProperties": False,
@@ -185,9 +159,8 @@ def _is_strict_int(value: Any) -> bool:
 def _require_non_empty_str(arguments: dict[str, Any], key: str) -> str:
     if key not in arguments:
         raise _InvalidParamsError(f"缺少必填参数: {key}")
-    val = arguments[key]
-    if not isinstance(val, str) or not val.strip():
-        raise _InvalidParamsError(f"参数 {key} 必须为非空字符串。")
+    val = _optional_non_empty_str(arguments, key)
+    assert val is not None
     return val
 
 
@@ -247,17 +220,29 @@ class MCPPrivacyServer:
             else (Path(env_root) if env_root else Path.cwd())
         )
         self.allowed_root = base.resolve()
-
-    def _sanitize_error_message(self, message: str) -> str:
-        """脱敏错误信息中的宿主机绝对路径，防止泄露本机用户名与根目录结构。"""
         root_str = str(self.allowed_root)
         root_posix = self.allowed_root.as_posix()
         flags = re.IGNORECASE if os.name == "nt" else 0
-        sanitized = re.sub(re.escape(root_str), "<root>", message, flags=flags)
+        root_patterns = [re.escape(root_str)]
         if root_posix != root_str:
-            sanitized = re.sub(re.escape(root_posix), "<root>", sanitized, flags=flags)
-        sanitized = _ABS_PATH_REDACT_RE.sub("<path>", sanitized)
-        return sanitized
+            root_patterns.append(re.escape(root_posix))
+        self._root_redact_re = re.compile("|".join(root_patterns), flags=flags)
+
+    def _sanitize_error_message(self, message: str) -> str:
+        """脱敏错误信息中的宿主机绝对路径，防止泄露本机用户名与根目录结构。"""
+        sanitized = self._root_redact_re.sub("<root>", message)
+        return _ABS_PATH_REDACT_RE.sub("<path>", sanitized)
+
+    def _load_bounded_config(self, target: Path, config_arg: str | None) -> ScanConfig:
+        """在 allowed_root 边界内加载配置文件，禁止外部敏感词文件越界。"""
+        config_path = self._resolve_bounded_path(config_arg) if config_arg else None
+        base_dir = target if target.is_dir() else target.parent
+        return load_config(
+            config_path=config_path,
+            base_dir=base_dir,
+            allowed_root=self.allowed_root,
+            allow_external_keywords_file=False,
+        )
 
     def _resolve_bounded_path(self, raw_path: str) -> Path:
         """校验目标路径处于 allowed_root 边界之内，防止路径穿越访问任意目录。"""
@@ -314,14 +299,7 @@ class MCPPrivacyServer:
             )
 
             target = self._resolve_bounded_path(raw_path)
-            config_path = self._resolve_bounded_path(config_arg) if config_arg else None
-            base_dir = target if target.is_dir() else target.parent
-            config = load_config(
-                config_path=config_path,
-                base_dir=base_dir,
-                allowed_root=self.allowed_root,
-                allow_external_keywords_file=False,
-            )
+            config = self._load_bounded_config(target, config_arg)
             fail_on = explicit_fail_on if explicit_fail_on is not None else config.fail_on
             result = scan_path(target, config=config, allowed_root=self.allowed_root)
             return self._serialize_tool_result(result, fail_on=fail_on, max_findings=max_findings)
@@ -342,14 +320,7 @@ class MCPPrivacyServer:
                 max_commits = raw_mc
 
             repo = self._resolve_bounded_path(raw_repo)
-            config_path = self._resolve_bounded_path(config_arg) if config_arg else None
-            base_dir = repo if repo.is_dir() else repo.parent
-            config = load_config(
-                config_path=config_path,
-                base_dir=base_dir,
-                allowed_root=self.allowed_root,
-                allow_external_keywords_file=False,
-            )
+            config = self._load_bounded_config(repo, config_arg)
             fail_on = explicit_fail_on if explicit_fail_on is not None else config.fail_on
             include_refs = config.include_refs if include_refs_arg is None else include_refs_arg
             result = scan_git_history(
@@ -620,6 +591,15 @@ def _write_framed_message(stream: BinaryIO, payload: dict[str, Any], mode: str) 
     stream.flush()
 
 
+def _try_write_framed(stream: BinaryIO, payload: dict[str, Any], mode: str) -> bool:
+    """安全写出响应帧；管道已关闭时返回 False。"""
+    try:
+        _write_framed_message(stream, payload, mode)
+        return True
+    except (BrokenPipeError, OSError):
+        return False
+
+
 def run_stdio_server(
     allowed_root: Path | None = None,
     in_stream: BinaryIO | None = None,
@@ -636,23 +616,13 @@ def run_stdio_server(
         except (EOFError, BrokenPipeError):
             break
         except _FrameParseError as exc:
-            try:
-                _write_framed_message(
-                    writer,
-                    _error_response(None, JSONRPC_PARSE_ERROR, str(exc)),
-                    exc.mode,
-                )
-            except (BrokenPipeError, OSError):
+            if not _try_write_framed(writer, _error_response(None, JSONRPC_PARSE_ERROR, str(exc)), exc.mode):
                 break
             continue
         except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as exc:
-            try:
-                _write_framed_message(
-                    writer,
-                    _error_response(None, JSONRPC_PARSE_ERROR, f"帧解析失败: {exc}"),
-                    "ndjson",
-                )
-            except (BrokenPipeError, OSError):
+            if not _try_write_framed(
+                writer, _error_response(None, JSONRPC_PARSE_ERROR, f"帧解析失败: {exc}"), "ndjson"
+            ):
                 break
             continue
 
@@ -660,11 +630,8 @@ def run_stdio_server(
             break
 
         response = server.handle_message(message)
-        if response is not None:
-            try:
-                _write_framed_message(writer, response, mode)
-            except (BrokenPipeError, OSError):
-                break
+        if response is not None and not _try_write_framed(writer, response, mode):
+            break
 
 
 def main(argv: list[str] | None = None) -> int:

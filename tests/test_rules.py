@@ -355,3 +355,33 @@ def test_m06_fallback_toml_single_quoted_literal() -> None:
     parsed = _fallback_parse_toml(toml_text)
     assert parsed["rules"]["literal_val"] == f"alpha{bs}nbeta{bs}tgamma"
     assert parsed["rules"]["literal_arr"] == [f"dir{bs}sub", f"x{bs}y"]
+
+
+def test_compiled_rule_context_matches_direct_evaluate_line() -> None:
+    """验证预编译规则上下文与直接 evaluate_line 在内置、高熵与重叠自定义词上完全等价。"""
+    from repoprivacy_guard.rules import CompiledRuleContext
+
+    cfg = ScanConfig(
+        custom_keywords=["ProjectX", "ProjectXSecret"],
+        allowed_email_domains={"example.com", "allowed.org"},
+    )
+    ctx = CompiledRuleContext.from_config(cfg)
+    lines = [
+        "def plain_func(a: int, b: dict[str, int]) -> int:",
+        _join("aws = '", "AKIA", "9876543210ABCDEF'"),
+        _join("pwd = '", "S3cur3#P@ss987", "'"),
+        _join("note = 'leak ", "ProjectXSecret", " and ", "ProjectX", "'"),
+        _join("webhook_secret = '", "Z9xQ4mK8pL2vR7wT", "3nB6jH1cF5yD8sA2'"),
+        _join("tel = '", "139", "87654321'"),
+        _join("path = '", chr(67), ":\\Users\\realdev\\a.py'"),
+        _join("mail = 'ops", "@", "private.io'"),
+    ]
+    for line in lines:
+        direct = evaluate_line(line, cfg)
+        compiled = evaluate_line(line, cfg, _context=ctx)
+        assert compiled == direct
+        # 带 skip_rules 同样完全一致
+        skip = {"EMAIL_ADDRESS", "CUSTOM_KEYWORD"}
+        assert evaluate_line(line, cfg, skip_rules=skip, _context=ctx) == evaluate_line(
+            line, cfg, skip_rules=skip
+        )

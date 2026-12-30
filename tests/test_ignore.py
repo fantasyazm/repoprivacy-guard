@@ -117,3 +117,20 @@ def test_m03_glob_match_collapses_repeated_double_stars() -> None:
     elapsed = time.perf_counter() - start
     assert elapsed < 0.05, f"glob 匹配耗时过长: {elapsed:.4f}s"
     assert _glob_match("a/b/c/target.txt", pattern) is True
+
+
+def test_ignore_matcher_cache_invalidation_and_mixed_rules() -> None:
+    """验证编译正则缓存命中及动态 add_pattern 后正确失效刷新。"""
+    matcher = IgnoreMatcher(patterns=["generated/", "*.snap", "/top.log", "docs/**/sub/*.md"])
+    assert matcher.is_ignored("generated/a.py")
+    assert matcher.is_ignored("a/b/test.snap")
+    assert matcher.is_ignored("top.log")
+    assert not matcher.is_ignored("sub/top.log")
+    assert matcher.is_ignored("docs/x/y/sub/doc.md")
+    assert not matcher.is_ignored("src/app.py")
+
+    # 动态追加规则后必须失效旧缓存
+    matcher.add_pattern("src/*.py")
+    assert matcher.is_ignored("src/app.py")
+    matcher.add_pattern("custom_dir/")
+    assert matcher.is_ignored("nested/custom_dir/file.txt")

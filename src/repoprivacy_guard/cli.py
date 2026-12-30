@@ -255,38 +255,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             run_stdio_server(allowed_root=args.root)
             return EXIT_OK
 
-        if args.command == "scan":
+        if args.command in ("scan", "scan-staged", "scan-history"):
             target = Path(args.path)
-            base_dir = target if target.is_dir() else target.parent
-            config = _build_effective_config(args, base_dir=base_dir)
-            result = scan_path(target, config=config)
-            return _emit_report(result, args, fail_on=config.fail_on)
-
-        if args.command == "scan-staged":
-            target = Path(args.path)
-            base_dir = target if target.is_dir() else target.parent
-            config = _build_effective_config(args, base_dir=base_dir)
-            result = scan_staged(target, config=config)
-            return _emit_report(result, args, fail_on=config.fail_on)
-
-        if args.command == "scan-history":
-            target = Path(args.path)
-            base_dir = target if target.is_dir() else target.parent
-            config = _build_effective_config(args, base_dir=base_dir)
-            if args.skip_commit_identities:
-                config.check_commit_identities = False
-            if args.exclude_ref_prefix is not None:
-                cleaned_prefixes = tuple(
-                    p.strip() for p in args.exclude_ref_prefix if p.strip()
-                )
-                config.exclude_ref_prefixes = cleaned_prefixes
-            include_refs = False if args.no_refs else config.include_refs
-            result = scan_git_history(
-                target,
-                config=config,
-                max_commits=args.max_commits,
-                include_refs=include_refs,
+            config = _build_effective_config(
+                args, base_dir=target if target.is_dir() else target.parent
             )
+            if args.command == "scan":
+                result = scan_path(target, config=config)
+            elif args.command == "scan-staged":
+                result = scan_staged(target, config=config)
+            else:
+                if args.skip_commit_identities:
+                    config.check_commit_identities = False
+                if args.exclude_ref_prefix is not None:
+                    config.exclude_ref_prefixes = tuple(
+                        p.strip() for p in args.exclude_ref_prefix if p.strip()
+                    )
+                include_refs = False if args.no_refs else config.include_refs
+                result = scan_git_history(
+                    target, config=config, max_commits=args.max_commits, include_refs=include_refs
+                )
             return _emit_report(result, args, fail_on=config.fail_on)
 
         if args.command == "check-text":
