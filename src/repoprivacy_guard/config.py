@@ -217,6 +217,16 @@ def _validate_regular_file_bounds(
     return resolved
 
 
+def _append_unique_keywords(target: list[str], words: list[str]) -> None:
+    """按原顺序向自定义敏感词列表追加不重复的非空词条。"""
+    existing = set(target)
+    for raw in words:
+        word = str(raw).strip()
+        if word and word not in existing:
+            existing.add(word)
+            target.append(word)
+
+
 def load_keywords_file(
     path: Path,
     *,
@@ -225,19 +235,10 @@ def load_keywords_file(
 ) -> list[str]:
     """从逐行文本文件加载自定义敏感词，忽略空行与 # 注释。"""
     resolved = _validate_regular_file_bounds(
-        path,
-        label="自定义敏感词文件",
-        max_bytes=max_bytes,
-        allowed_root=allowed_root,
+        path, label="自定义敏感词文件", max_bytes=max_bytes, allowed_root=allowed_root
     )
-    keywords: list[str] = []
     text = resolved.read_text(encoding="utf-8", errors="replace")
-    for line in text.splitlines():
-        item = line.strip()
-        if not item or item.startswith("#"):
-            continue
-        keywords.append(item)
-    return keywords
+    return [item for line in text.splitlines() if (item := line.strip()) and not item.startswith("#")]
 
 
 def load_config(
@@ -254,44 +255,41 @@ def load_config(
 
     if config_path is not None:
         resolved_config = _validate_regular_file_bounds(
-            config_path,
-            label="配置文件",
-            max_bytes=MAX_CONFIG_FILE_BYTES,
-            allowed_root=allowed_root,
+            config_path, label="配置文件", max_bytes=MAX_CONFIG_FILE_BYTES, allowed_root=allowed_root
         )
     elif base_dir is not None:
         candidate = base_dir / DEFAULT_CONFIG_FILENAME
         if candidate.exists() and candidate.is_file():
             resolved_config = _validate_regular_file_bounds(
-                candidate,
-                label="配置文件",
-                max_bytes=MAX_CONFIG_FILE_BYTES,
-                allowed_root=allowed_root,
+                candidate, label="配置文件", max_bytes=MAX_CONFIG_FILE_BYTES, allowed_root=allowed_root
             )
 
     if resolved_config is not None:
-        raw_text = resolved_config.read_text(encoding="utf-8")
-        data = parse_toml_text(raw_text)
-        kw_boundary: Path | None = allowed_root
+        data = parse_toml_text(resolved_config.read_text(encoding="utf-8"))
+        kw_boundary = allowed_root
         if kw_boundary is None and not allow_external_keywords_file:
             kw_boundary = resolved_config.parent.resolve()
-        _apply_toml_dict(
-            config,
-            data,
-            resolved_config.parent,
-            keywords_allowed_root=kw_boundary,
-        )
+        _apply_toml_dict(config, data, resolved_config.parent, keywords_allowed_root=kw_boundary)
 
     if keywords_file is not None:
-        extra_words = load_keywords_file(
-            keywords_file,
-            allowed_root=allowed_root,
+        _append_unique_keywords(
+            config.custom_keywords, load_keywords_file(keywords_file, allowed_root=allowed_root)
         )
-        for word in extra_words:
-            if word not in config.custom_keywords:
-                config.custom_keywords.append(word)
 
     return config
+
+
+_SCAN_FIELD_CASTERS: tuple[tuple[str, Any], ...] = (
+    ("fail_on", lambda v: Severity.parse(str(v))),
+    ("enable_cn_phone", bool),
+    ("enable_entropy", bool),
+    ("entropy_threshold", float),
+    ("entropy_min_length", int),
+    ("max_file_size_bytes", int),
+    ("respect_ignore_file", bool),
+    ("include_refs", bool),
+    ("check_commit_identities", bool),
+)
 
 
 def _apply_toml_dict(
@@ -304,30 +302,13 @@ def _apply_toml_dict(
     """将解析后的 TOML 字典应用到 ScanConfig 实例。"""
     scan_section = data.get("scan", {})
     if isinstance(scan_section, dict):
-        if "fail_on" in scan_section:
-            config.fail_on = Severity.parse(str(scan_section["fail_on"]))
-        if "enable_cn_phone" in scan_section:
-            config.enable_cn_phone = bool(scan_section["enable_cn_phone"])
-        if "enable_entropy" in scan_section:
-            config.enable_entropy = bool(scan_section["enable_entropy"])
-        if "entropy_threshold" in scan_section:
-            config.entropy_threshold = float(scan_section["entropy_threshold"])
-        if "entropy_min_length" in scan_section:
-            config.entropy_min_length = int(scan_section["entropy_min_length"])
-        if "max_file_size_bytes" in scan_section:
-            config.max_file_size_bytes = int(scan_section["max_file_size_bytes"])
-        if "respect_ignore_file" in scan_section:
-            config.respect_ignore_file = bool(scan_section["respect_ignore_file"])
-        if "include_refs" in scan_section:
-            config.include_refs = bool(scan_section["include_refs"])
-        if "check_commit_identities" in scan_section:
-            config.check_commit_identities = bool(scan_section["check_commit_identities"])
-        if "exclude_ref_prefixes" in scan_section:
-            raw_prefixes = scan_section["exclude_ref_prefixes"]
-            if isinstance(raw_prefixes, list):
-                config.exclude_ref_prefixes = tuple(
-                    str(p).strip() for p in raw_prefixes if str(p).strip()
-                )
+        for field_name, caster in _SCAN_FIELD_CASTERS:
+            if field_name in scan_section:
+                setattr(config, field_name, caster(scan_section[field_name]))
+        if isinstance(scan_section.get("exclude_ref_prefixes"), list):
+            config.exclude_ref_prefixes = tuple(
+                str(p).strip() for p in scan_section["exclude_ref_prefixes"] if str(p).strip()
+            )
         if "git_timeout_seconds" in scan_section:
             timeout_val = float(scan_section["git_timeout_seconds"])
             if timeout_val > 0:
@@ -341,25 +322,18 @@ def _apply_toml_dict(
             domains = {str(d).strip().lower() for d in rules_section["allowed_email_domains"]}
             config.allowed_email_domains = set(DEFAULT_ALLOWED_EMAIL_DOMAINS) | domains
         if "allowed_emails" in rules_section:
-            config.allowed_emails = {
-                str(e).strip().lower() for e in rules_section["allowed_emails"]
-            }
+            config.allowed_emails = {str(e).strip().lower() for e in rules_section["allowed_emails"]}
         if "custom_keyword_severity" in rules_section:
-            config.custom_keyword_severity = Severity.parse(
-                str(rules_section["custom_keyword_severity"])
-            )
+            config.custom_keyword_severity = Severity.parse(str(rules_section["custom_keyword_severity"]))
         if "custom_keywords" in rules_section:
-            for word in rules_section["custom_keywords"]:
-                word_str = str(word).strip()
-                if word_str and word_str not in config.custom_keywords:
-                    config.custom_keywords.append(word_str)
-        if "custom_keywords_file" in rules_section and rules_section["custom_keywords_file"]:
+            _append_unique_keywords(config.custom_keywords, rules_section["custom_keywords"])
+        if rules_section.get("custom_keywords_file"):
             kw_path = Path(str(rules_section["custom_keywords_file"]))
             if not kw_path.is_absolute():
                 kw_path = config_dir / kw_path
-            for word in load_keywords_file(kw_path, allowed_root=keywords_allowed_root):
-                if word not in config.custom_keywords:
-                    config.custom_keywords.append(word)
+            _append_unique_keywords(
+                config.custom_keywords, load_keywords_file(kw_path, allowed_root=keywords_allowed_root)
+            )
 
     ignore_section = data.get("ignore", {})
     if isinstance(ignore_section, dict) and "patterns" in ignore_section:

@@ -246,3 +246,35 @@ def test_m04_commit_identities_residual_refs_and_binary_skipped_count(tmp_path: 
     cfg_clean = ScanConfig(allowed_emails={private_email})
     hist_clean = scan_git_history(repo, config=cfg_clean)
     assert [f for f in hist_clean.findings if f.file_path.startswith("commit-identity:")] == []
+
+
+def test_scan_git_history_dag_refs_matches_git_for_each_ref(tmp_path: Path) -> None:
+    """验证内存 DAG 批量反查与 max_commits 回退分支对多分支/标签可达 refs 完全一致。"""
+    repo = _init_temp_repo(tmp_path)
+    secret = _join("AKIA", "DAGREF1234567890")
+    (repo / "leak.txt").write_text(f"k={secret}\n", encoding="utf-8")
+    _git(repo, "add", "leak.txt")
+    _git(repo, "commit", "-m", "c1 leak")
+    leak_sha = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-b", "release")
+    (repo / "rel.txt").write_text("rel\n", encoding="utf-8")
+    _git(repo, "add", "rel.txt")
+    _git(repo, "commit", "-m", "c2 release")
+    _git(repo, "tag", "-a", "v1.0.0", "-m", "annotated tag")
+
+    _git(repo, "checkout", "main")
+    (repo / "leak.txt").unlink()
+    (repo / "clean.txt").write_text("clean\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "c3 clean main")
+
+    full_hist = scan_git_history(repo)
+    limited_hist = scan_git_history(repo, max_commits=5)
+
+    full_hits = [f for f in full_hist.findings if f.rule_id == "AWS_ACCESS_KEY"]
+    limited_hits = [f for f in limited_hist.findings if f.rule_id == "AWS_ACCESS_KEY"]
+    assert len(full_hits) == 1 and len(limited_hits) == 1
+    assert full_hits[0].commit == leak_sha[:12]
+    assert full_hits[0].refs == limited_hits[0].refs
+    assert set(full_hits[0].refs) == {"refs/heads/main", "refs/heads/release", "refs/tags/v1.0.0"}

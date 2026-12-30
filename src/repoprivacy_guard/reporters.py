@@ -20,48 +20,50 @@ _SARIF_LEVEL_MAP: dict[Severity, str] = {
     Severity.MAJOR: "warning",
     Severity.MINOR: "note",
 }
+_PASCAL_VALID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
+_PASCAL_SPLIT_RE = re.compile(r"[^A-Za-z0-9]+")
 
 
 def _to_pascal_case(name: str) -> str:
     """将规则展示名称规范化为无空格 PascalCase（符合 SARIF driver.rules[].name 规范）。"""
-    if re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", name):
+    if _PASCAL_VALID_RE.match(name):
         return name
-    parts = [part for part in re.split(r"[^A-Za-z0-9]+", name) if part]
-    if not parts:
-        return "Rule"
-    return "".join(part[0].upper() + part[1:] for part in parts)
+    parts = [part for part in _PASCAL_SPLIT_RE.split(name) if part]
+    return "".join(part[0].upper() + part[1:] for part in parts) if parts else "Rule"
+
+
+def _make_sarif_rule(
+    rule_id: str,
+    name: str,
+    severity: Severity,
+    message: str,
+    remediation: str,
+    tags: list[str],
+) -> dict[str, Any]:
+    return {
+        "id": rule_id,
+        "name": _to_pascal_case(name),
+        "shortDescription": {"text": message},
+        "help": {"text": remediation},
+        "defaultConfiguration": {"level": _SARIF_LEVEL_MAP[severity]},
+        "properties": {"severity": severity.value, "tags": tags},
+    }
 
 
 def _encode_sarif_uri(file_path: str) -> tuple[str, list[dict[str, str]] | None]:
     """生成符合 RFC 3986 的 SARIF artifactLocation.uri，并为虚拟来源附加 logicalLocations。"""
     normalized = file_path.replace("\\", "/")
-
     if normalized == "<text>":
         return "virtual/text", [{"name": "<text>", "kind": "text"}]
-
-    if normalized.startswith("commit-message:"):
-        sha = normalized.split(":", 1)[1]
-        safe_sha = quote(sha, safe="-_.~")
-        return (
-            f"virtual/commit-message/{safe_sha}",
-            [{"name": normalized, "kind": "commit-message"}],
-        )
-
-    if normalized.startswith("commit-identity:"):
-        sha = normalized.split(":", 1)[1]
-        safe_sha = quote(sha, safe="-_.~")
-        return (
-            f"virtual/commit-identity/{safe_sha}",
-            [{"name": normalized, "kind": "commit-identity"}],
-        )
-
     if normalized == "git-refs":
         return "virtual/git-refs", [{"name": "git-refs", "kind": "git-refs"}]
-
+    for prefix, kind in (("commit-message:", "commit-message"), ("commit-identity:", "commit-identity")):
+        if normalized.startswith(prefix):
+            safe_sha = quote(normalized.split(":", 1)[1], safe="-_.~")
+            return f"virtual/{kind}/{safe_sha}", [{"name": normalized, "kind": kind}]
     while normalized.startswith("./"):
         normalized = normalized[2:]
-    encoded_uri = quote(normalized, safe="/-_.~")
-    return encoded_uri, None
+    return quote(normalized, safe="/-_.~"), None
 
 
 def _compute_partial_fingerprint(item: Finding) -> str:
@@ -87,14 +89,12 @@ def format_text(result: ScanResult, fail_on: Severity = Severity.BLOCKER) -> str
     residual_refs = result.metadata.get("residual_refs") if result.metadata else None
     if residual_refs:
         lines.append(f"检测到残留历史引用 ({len(residual_refs)}): {', '.join(residual_refs)}")
-
     if not result.findings:
         lines.append("未发现匹配项，当前扫描通过。")
         return "\n".join(lines)
 
     lines.append("")
     for index, item in enumerate(result.findings, start=1):
-        location = f"{item.file_path}:{item.line}:{item.column}"
         extra_tags: list[str] = []
         if item.commit:
             extra_tags.append(f"commit={item.commit}")
@@ -105,9 +105,9 @@ def format_text(result: ScanResult, fail_on: Severity = Severity.BLOCKER) -> str
         if item.entropy is not None:
             extra_tags.append(f"entropy={item.entropy:.2f}")
         tag_suffix = f" ({' | '.join(extra_tags)})" if extra_tags else ""
-
         lines.append(
-            f"{index}. [{item.severity.value.upper()}] {item.rule_id} @ {location}{tag_suffix}"
+            f"{index}. [{item.severity.value.upper()}] {item.rule_id} @ "
+            f"{item.file_path}:{item.line}:{item.column}{tag_suffix}"
         )
         lines.append(f"   说明: {item.message}")
         lines.append(f"   脱敏命中: {item.masked_match}")
@@ -117,12 +117,11 @@ def format_text(result: ScanResult, fail_on: Severity = Severity.BLOCKER) -> str
 
     lines.append("-" * 72)
     blocked = result.has_blocking_findings(fail_on)
-    status_text = (
+    lines.append(
         f"阻断：存在达到或超过 {fail_on.value} 级别的命中项。"
         if blocked
         else f"通过：未触发 {fail_on.value} 级别阻断阈值。"
     )
-    lines.append(status_text)
     return "\n".join(lines)
 
 
@@ -139,70 +138,41 @@ def build_sarif_dict(result: ScanResult) -> dict[str, Any]:
     for rule in BUILTIN_RULES:
         rule_index_map[rule.rule_id] = len(rules_descriptor)
         rules_descriptor.append(
-            {
-                "id": rule.rule_id,
-                "name": _to_pascal_case(rule.name),
-                "shortDescription": {"text": rule.message},
-                "help": {"text": rule.remediation},
-                "defaultConfiguration": {"level": _SARIF_LEVEL_MAP[rule.severity]},
-                "properties": {
-                    "severity": rule.severity.value,
-                    "tags": ["security", "privacy", "secret-scanning"],
-                },
-            }
+            _make_sarif_rule(
+                rule.rule_id, rule.name, rule.severity, rule.message,
+                rule.remediation, ["security", "privacy", "secret-scanning"],
+            )
         )
-
     for extra in EXTRA_RULE_CATALOG:
         rule_id = extra["rule_id"]
-        if rule_id in rule_index_map:
-            continue
-        sev = Severity.parse(extra["severity"])
-        rule_index_map[rule_id] = len(rules_descriptor)
-        rules_descriptor.append(
-            {
-                "id": rule_id,
-                "name": _to_pascal_case(extra["name"]),
-                "shortDescription": {"text": extra["message"]},
-                "help": {"text": extra["remediation"]},
-                "defaultConfiguration": {"level": _SARIF_LEVEL_MAP[sev]},
-                "properties": {
-                    "severity": sev.value,
-                    "tags": ["security", "privacy"],
-                },
-            }
-        )
+        if rule_id not in rule_index_map:
+            rule_index_map[rule_id] = len(rules_descriptor)
+            rules_descriptor.append(
+                _make_sarif_rule(
+                    rule_id, extra["name"], Severity.parse(extra["severity"]),
+                    extra["message"], extra["remediation"], ["security", "privacy"],
+                )
+            )
 
     sarif_results: list[dict[str, Any]] = []
     for item in result.findings:
         if item.rule_id not in rule_index_map:
             rule_index_map[item.rule_id] = len(rules_descriptor)
             rules_descriptor.append(
-                {
-                    "id": item.rule_id,
-                    "name": _to_pascal_case(item.rule_name or item.rule_id),
-                    "shortDescription": {"text": item.message},
-                    "help": {"text": item.remediation},
-                    "defaultConfiguration": {"level": _SARIF_LEVEL_MAP[item.severity]},
-                    "properties": {
-                        "severity": item.severity.value,
-                        "tags": ["security", "privacy"],
-                    },
-                }
+                _make_sarif_rule(
+                    item.rule_id, item.rule_name or item.rule_id, item.severity,
+                    item.message, item.remediation, ["security", "privacy"],
+                )
             )
 
         uri, logical_locations = _encode_sarif_uri(item.file_path)
-        start_line = max(1, item.line)
         start_col = max(1, item.column)
         end_col = (
             max(start_col + 1, item.end_column)
             if item.end_column is not None
             else start_col + max(1, len(item.masked_match))
         )
-
-        properties: dict[str, Any] = {
-            "severity": item.severity.value,
-            "maskedMatch": item.masked_match,
-        }
+        properties: dict[str, Any] = {"severity": item.severity.value, "maskedMatch": item.masked_match}
         if item.commit:
             properties["commit"] = item.commit
         if item.refs:
@@ -216,7 +186,7 @@ def build_sarif_dict(result: ScanResult) -> dict[str, Any]:
             "physicalLocation": {
                 "artifactLocation": {"uri": uri},
                 "region": {
-                    "startLine": start_line,
+                    "startLine": max(1, item.line),
                     "startColumn": start_col,
                     "endColumn": end_col,
                     "snippet": {"text": item.masked_snippet},
@@ -231,13 +201,9 @@ def build_sarif_dict(result: ScanResult) -> dict[str, Any]:
                 "ruleId": item.rule_id,
                 "ruleIndex": rule_index_map[item.rule_id],
                 "level": _SARIF_LEVEL_MAP[item.severity],
-                "message": {
-                    "text": f"{item.message}（脱敏命中: {item.masked_match}）",
-                },
+                "message": {"text": f"{item.message}（脱敏命中: {item.masked_match}）"},
                 "locations": [location_entry],
-                "partialFingerprints": {
-                    "primaryLocationLineHash": _compute_partial_fingerprint(item),
-                },
+                "partialFingerprints": {"primaryLocationLineHash": _compute_partial_fingerprint(item)},
                 "properties": properties,
             }
         )

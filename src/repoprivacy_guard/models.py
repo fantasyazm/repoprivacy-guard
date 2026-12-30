@@ -105,6 +105,17 @@ def mask_line_spans(
         return []
 
     line_len = len(line)
+    # 单命中快路径：免去排序与重叠区间合并
+    if len(spans) == 1:
+        raw_start, raw_end, raw_text = spans[0]
+        start = max(0, min(raw_start, line_len))
+        end = max(start, min(raw_end, line_len))
+        masked_seg = mask_value(raw_text or line[start:end])
+        sanitized = line[:start] + masked_seg + line[end:]
+        stripped = sanitized.strip()
+        pos_start = max(0, min(start - (len(sanitized) - len(sanitized.lstrip())), len(stripped)))
+        return [_window_around_span(stripped, pos_start, min(pos_start + len(masked_seg), len(stripped)), max_length)]
+
     # 1. 归一化区间并按起始位置排序后合并重叠区，防止极端部分重叠残留明文
     indexed = sorted(
         (
@@ -125,16 +136,16 @@ def mask_line_spans(
         else:
             merged.append([start, end, text or line[start:end], [orig_idx]])
 
-    # 2. 按 [start, end) 倒序一次性替换得到全脱敏整行，并记录每段在脱敏行中的偏移
+    # 2. 按 [start, end) 倒序一次性替换得到全脱敏整行
     sanitized = line
-    replacements: list[tuple[int, int, str, list[int]]] = []
-    for start, end, raw_seg, orig_indices in merged:
-        replacements.append((start, end, mask_value(raw_seg), orig_indices))
-
+    replacements = [
+        (start, end, mask_value(raw_seg), orig_indices)
+        for start, end, raw_seg, orig_indices in merged
+    ]
     for start, end, masked_seg, _ in reversed(replacements):
         sanitized = sanitized[:start] + masked_seg + sanitized[end:]
 
-    # 3. 计算每个合并区间在 sanitized（及 strip 后）的精确起止位置
+    # 3. 计算每个合并区间在 strip 后脱敏行中的精确起止位置
     leading_ws = len(sanitized) - len(sanitized.lstrip())
     sanitized_stripped = sanitized.strip()
     stripped_len = len(sanitized_stripped)
@@ -142,25 +153,19 @@ def mask_line_spans(
     delta = 0
     span_positions: dict[int, tuple[int, int]] = {}
     for start, end, masked_seg, orig_indices in replacements:
-        new_start = start + delta - leading_ws
-        new_end = new_start + len(masked_seg)
-        clamped_start = max(0, min(new_start, stripped_len))
-        clamped_end = max(clamped_start, min(new_end, stripped_len))
+        new_start = max(0, min(start + delta - leading_ws, stripped_len))
+        new_end = max(new_start, min(new_start + len(masked_seg), stripped_len))
         for orig_idx in orig_indices:
-            span_positions[orig_idx] = (clamped_start, clamped_end)
+            span_positions[orig_idx] = (new_start, new_end)
         delta += len(masked_seg) - (end - start)
 
-    # 4. 为每条原始命中围绕其脱敏区间截取 max_length 窗口
-    snippets: list[str] = []
-    for orig_idx in range(len(spans)):
-        pos_start, pos_end = span_positions[orig_idx]
-        snippets.append(
-            _window_around_span(sanitized_stripped, pos_start, pos_end, max_length)
-        )
-    return snippets
+    return [
+        _window_around_span(sanitized_stripped, *span_positions[orig_idx], max_length)
+        for orig_idx in range(len(spans))
+    ]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Finding:
     """单条扫描命中记录（仅保存脱敏后的片段与位置信息）。"""
 
@@ -219,11 +224,7 @@ class ScanResult:
 
     def counts_by_severity(self) -> dict[str, int]:
         """按严重级别统计命中数。"""
-        counts = {
-            Severity.BLOCKER.value: 0,
-            Severity.MAJOR.value: 0,
-            Severity.MINOR.value: 0,
-        }
+        counts = {Severity.BLOCKER.value: 0, Severity.MAJOR.value: 0, Severity.MINOR.value: 0}
         for item in self.findings:
             counts[item.severity.value] += 1
         return counts
@@ -251,32 +252,15 @@ class ScanResult:
 
 
 DEFAULT_ALLOWED_EMAIL_DOMAINS: tuple[str, ...] = (
-    "example.com",
-    "example.org",
-    "example.net",
-    "localhost",
-    "users.noreply.github.com",
-    "noreply.github.com",
-    "test.local",
-    "invalid",
+    "example.com", "example.org", "example.net", "localhost",
+    "users.noreply.github.com", "noreply.github.com", "test.local", "invalid",
 )
 
 DEFAULT_IGNORED_DIRS: tuple[str, ...] = (
-    ".git",
-    ".hg",
-    ".svn",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".pytest_cache",
-    ".ruff_cache",
-    ".mypy_cache",
-    "node_modules",
-    ".tox",
-    "dist",
-    "build",
+    ".git", ".hg", ".svn", ".venv", "venv", "__pycache__",
+    ".pytest_cache", ".ruff_cache", ".mypy_cache", "node_modules",
+    ".tox", "dist", "build",
 )
-
 
 DEFAULT_EXCLUDE_REF_PREFIXES: tuple[str, ...] = ("refs/orca/checkpoints/",)
 
